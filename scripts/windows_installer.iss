@@ -4,7 +4,9 @@
 ;   2) Open this script in Inno Setup Compiler (https://jrsoftware.org/isinfo.php) and click Build.
 
 #define MyAppName "OmdaShare"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "OmdaShare"
 #define MyAppExeName "omdashare.exe"
 #define ReleaseDir "..\app\build\windows\x64\runner\Release"

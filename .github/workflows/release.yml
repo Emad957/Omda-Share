@@ -1,0 +1,114 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach artifacts to (e.g. v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release tag: $tag (version: $ver)"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Run static analysis
+        working-directory: app
+        run: flutter analyze lib
+
+      - name: Run tests
+        working-directory: app
+        run: flutter test --concurrency=1
+
+      - name: Build Windows Release
+        working-directory: app
+        run: flutter build windows --release
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc -ErrorAction Stop).Source
+          }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build Installer, Portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $relDir = "app\build\windows\x64\runner\Release"
+          $outDir = "scripts\Output"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          # Clean any accidental logs
+          Get-ChildItem $relDir -Recurse -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          # Compile Inno Setup installer (override version/output filename from tag)
+          & "$env:ISCC" "/DMyAppVersion=$ver" "scripts\windows_installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = "$outDir\OmdaShare-Setup-$ver.exe"
+          $zipPath = "$outDir\OmdaShare-$ver-windows-x64-portable.zip"
+
+          # Create portable ZIP
+          $tmp = "$outDir\_portable_tmp\OmdaShare"
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          Copy-Item "$relDir\*" $tmp -Recurse -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory("$outDir\_portable_tmp", $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          Remove-Item -Recurse -Force "$outDir\_portable_tmp"
+
+          # Generate SHA256SUMS.txt
+          $h1 = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "$h1  OmdaShare-Setup-$ver.exe`n$h2  OmdaShare-$ver-windows-x64-portable.zip`n"
+          [System.IO.File]::WriteAllText("$outDir\SHA256SUMS.txt", $sums, [System.Text.UTF8Encoding]::new($false))
+
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: OmdaShare ${{ steps.meta.outputs.tag }} — Windows Desktop
+          generate_release_notes: true
+          files: |
+            scripts/Output/OmdaShare-Setup-${{ steps.meta.outputs.version }}.exe
+            scripts/Output/OmdaShare-${{ steps.meta.outputs.version }}-windows-x64-portable.zip
+            scripts/Output/SHA256SUMS.txt
