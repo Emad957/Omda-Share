@@ -1,0 +1,35 @@
+# Build & temporary directories
+**/build/
+**/.dart_tool/
+.tmp/
+.uitest/
+
+# Windows desktop build & installer outputs
+**/windows/flutter/ephemeral/
+scripts/Output/
+*.exe
+*.msi
+*.dll
+*.pdb
+
+# Flutter ephemeral & caches
+**/ephemeral/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+
+# Local secrets & signing files (safety net)
+**/local.properties
+**/key.properties
+**/*.jks
+**/*.keystore
+*.env
+*.env.*
+
+# Logs & IDE / OS caches
+*.log
+.idea/
+.vscode/
+*.swp
+*.lock
+.DS_Store
+Thumbs.db

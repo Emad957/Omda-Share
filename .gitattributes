@@ -1,0 +1,20 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+# Windows scripts and installer definitions
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.rc text eol=crlf
+*.manifest text eol=crlf
+
+# Binary files
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.pdf binary
+*.exe binary
+*.dll binary

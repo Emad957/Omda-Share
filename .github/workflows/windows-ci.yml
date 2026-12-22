@@ -1,0 +1,49 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main, windows-public ]
+  pull_request:
+    branches: [ main, windows-public ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Analyze, Test & Build (Windows)
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run static analysis
+        run: flutter analyze lib
+
+      - name: Run tests
+        run: flutter test --concurrency=1
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+      - name: Upload Windows Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmdaShare-Windows-x64
+          path: app/build/windows/x64/runner/Release/
+          retention-days: 7

@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to **OmdaShare (Windows Desktop)** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-22
+
+### Added
+- Initial public **Windows Desktop** release of OmdaShare (v1.0.0+4).
+- Zero-config local LAN peer discovery (UDP `53317`) and direct TCP transfer (`53318`).
+- Mandatory end-to-end encryption using **X25519** key exchange and **ChaCha20-Poly1305 AEAD**.
+- Deterministic 6-digit verification PIN for peer verification.
+- Zero-RAM 512 KB chunk streaming via `RandomAccessFile` with multi-stream parallel TCP sockets.
+- Resumable transfers via `.part` tracking and real-time SHA-256 integrity verification.
+- Long-lived crypto worker isolates (`CryptoPool`) for high desktop throughput.
+- Embedded **Web Share** HTTP server (`53319`) for zero-install browser download, streamed ZIP download, and upload.
+- Dedicated desktop drag-and-drop file & folder picker preserving root folder structure.
+- Automatic Windows Defender Firewall setup (`WindowsFirewallService`) plus `scripts/allow_firewall.bat`.
+- Inno Setup Windows installer script (`scripts/windows_installer.iss`) with Desktop shortcut, Right-Click context menu, **Send to** integration, and firewall rules.
+- Full bilingual UI (Arabic with RTL & English, plus multi-language localization data) with Dark and Light themes.
+- GitHub Actions Windows CI workflow, issue templates, PR template, and open-source documentation.

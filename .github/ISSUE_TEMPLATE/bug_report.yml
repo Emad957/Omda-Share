@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in OmdaShare (Windows Desktop)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a bug! Please fill in the details below so we can reproduce and fix it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear description of what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open OmdaShare
+        2. Click '...'
+        3. Select files '...'
+        4. See error
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2 (64-bit)
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: OmdaShare version
+      placeholder: e.g. v1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional context / logs
+      description: Network setup (same Wi-Fi / hotspot / Ethernet), firewall status, or screenshots.
