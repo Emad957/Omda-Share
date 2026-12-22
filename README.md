@@ -2,13 +2,13 @@
 
 # ⚡ OmdaShare 
 
-**Ultra-Fast, End-to-End Encrypted Local P2P File Transfer for Windows Desktop**
+**Ultra-Fast, End-to-End Encrypted Local P2P File Transfer for Windows, Linux & macOS**
 
 *No Ads · No Bloat · No Tracking · No Cloud Servers — 100% Direct over Your Local Network*
 
-[![Windows CI](https://github.com/Emad957/Omda-Share/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/Emad957/Omda-Share/actions/workflows/windows-ci.yml)
+[![Desktop CI](https://github.com/Emad957/Omda-Share/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/Emad957/Omda-Share/actions/workflows/windows-ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(64--bit)-0078D4.svg)]()
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS-0078D4.svg)]()
 [![Flutter](https://img.shields.io/badge/Flutter-3.47.7-02569B.svg?logo=flutter&logoColor=white)](https://flutter.dev)
 [![Dart](https://img.shields.io/badge/Dart-3.13.5-0175C2.svg?logo=dart&logoColor=white)](https://dart.dev)
 [![Releases](https://img.shields.io/github/v/release/Emad957/Omda-Share?include_prereleases&label=Release)](https://github.com/Emad957/Omda-Share/releases)
@@ -20,10 +20,10 @@
 ## Table of Contents
 
 - [Key Highlights](#-key-highlights)
+- [Download](#-download)
 - [Security & Privacy](#-security--privacy)
 - [Repository Structure](#-repository-structure)
-- [Prerequisites](#-prerequisites)
-- [Build & Run on Windows](#-build--run-on-windows)
+- [Build & Run from Source](#-build--run-from-source)
 - [Tests & Benchmarks](#-tests--benchmarks)
 - [Windows Firewall Setup](#-windows-firewall-setup)
 - [Contributing & Community](#-contributing--community)
@@ -34,6 +34,7 @@
 ## 🚀 Key Highlights
 
 - **Serverless & 100% Private**: All transfers happen directly device-to-device on your local network. Zero cloud relay, zero central servers, zero analytics telemetry.
+- **Cross-Platform Desktop**: Native builds for **Windows**, **Linux**, and **macOS** from one lean Flutter codebase.
 - **High-Speed LAN Discovery & Transfer**:
   - Zero-config peer discovery via UDP broadcast beacons (`53317`) and direct TCP sockets (`53318`).
   - **Zero-RAM Chunk Streaming**: Streams files in 512 KB chunks via `RandomAccessFile` without loading entire files into RAM.
@@ -42,14 +43,26 @@
   - **Incremental Integrity**: Real-time SHA-256 verification during chunk streaming.
 - **Built-in Web Share (Zero Install)**:
   - Launches an embedded local HTTP server (`53319`).
-  - Anyone on the same Wi-Fi or hotspot can scan the QR code or open the local URL in any browser to download individual files, download all as a streamed ZIP, or upload files back to the PC.
-- **Native Windows Desktop Experience**:
-  - Dedicated drag-and-drop file & folder picker that preserves root folder structure.
-  - Automatic Windows Defender Firewall configuration via `WindowsFirewallService` (plus a 1-click helper script).
-  - Auto default gateway probe for hotspot connections when subnet broadcast is blocked.
-  - Right-click context menu & **Send to** integration (via the Inno Setup installer).
-  - Native Windows notifications and long-lived crypto worker isolates (`CryptoPool`).
+  - Anyone on the same Wi-Fi or hotspot can scan the QR code or open the local URL in any browser to download individual files, download all as a streamed ZIP, or upload files back to the computer.
+- **Native Desktop Experience**:
+  - Drag-and-drop file & folder picker preserving root folder structure.
+  - Native system notifications, native file openers (`explorer.exe`, `open`, `xdg-open`), and long-lived crypto worker isolates (`CryptoPool`).
+  - Windows extras: automatic Windows Defender Firewall setup (`WindowsFirewallService`), auto default gateway probe for hotspot connections, Right-Click context menu & **Send to** integration (via the Inno Setup installer).
 - **Bilingual & Themes**: Native Arabic (العربية) with full RTL layout and English (plus additional localization entries), with Dark and Light themes.
+
+---
+
+## 📦 Download
+
+Grab the latest pre-built binaries from [**GitHub Releases**](https://github.com/Emad957/Omda-Share/releases/latest):
+
+| Platform | Asset | Notes |
+| :--- | :--- | :--- |
+| **Windows (Installer)** | `OmdaShare-Setup-<version>.exe` | Recommended — Desktop shortcut, Right-Click menu, Send to & firewall rules |
+| **Windows (Portable)** | `OmdaShare-<version>-windows-x64-portable.zip` | Extract and run `OmdaShare\omdashare.exe` |
+| **Linux (x64)** | `OmdaShare-<version>-linux-x64.tar.gz` | Extract and run `./omdashare` |
+| **macOS** | `OmdaShare-<version>-macos.zip` | Unsigned build: Right-Click → **Open** on first launch |
+| **Checksums** | `SHA256SUMS.txt` | Verify download integrity |
 
 ---
 
@@ -70,7 +83,9 @@ See [SECURITY.md](SECURITY.md) for our vulnerability disclosure policy.
 .
 ├── .github/
 │   ├── ISSUE_TEMPLATE/                # Bug report & feature request forms
-│   ├── workflows/windows-ci.yml       # Automated analyze, test & Windows release build
+│   ├── workflows/
+│   │   ├── windows-ci.yml             # Cross-platform CI (Windows, Linux & macOS)
+│   │   └── release.yml                # Automated release builds on v* tags
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── app/
 │   ├── assets/                        # App SVG icons & image assets
@@ -79,16 +94,18 @@ See [SECURITY.md](SECURITY.md) for our vulnerability disclosure policy.
 │   │   ├── core/                      # Theme, i18n, constants, CryptoPool & E2EE
 │   │   ├── domain/                    # Device, file, manifest, Wi-Fi band & protocol models
 │   │   ├── engine/                    # TransferManager, ChunkStreamer, ChunkReceiver
-│   │   ├── services/                  # Windows firewall/hotspot, storage, history, notifications
+│   │   ├── services/                  # Firewall/hotspot, storage, history, notifications
 │   │   ├── transports/                # LAN (TCP/UDP) & embedded Web Share HTTP server
 │   │   └── ui/                        # Screens, dialogs & reusable widgets
+│   ├── linux/                         # Linux GTK runner & CMake config
+│   ├── macos/                         # macOS runner, entitlements, icons & Xcode project
 │   ├── test/                          # Automated unit/integration tests & benchmark tools
 │   ├── windows/                       # Windows C++ runner, icon, manifest & CMake config
 │   ├── analysis_options.yaml
 │   └── pubspec.yaml
 ├── scripts/
 │   ├── allow_firewall.bat             # 1-click Windows Firewall setup (Run as Admin)
-│   └── windows_installer.iss          # Inno Setup script for OmdaShare-Setup-1.0.0.exe
+│   └── windows_installer.iss          # Inno Setup script for Windows installer
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
@@ -98,47 +115,48 @@ See [SECURITY.md](SECURITY.md) for our vulnerability disclosure policy.
 
 ---
 
-## 🛠️ Prerequisites
+## ▶️ Build & Run from Source
 
-- Windows 10 or 11 (64-bit)
-- [Flutter SDK](https://flutter.dev) `3.47.7`+ (stable)
-- [Dart SDK](https://dart.dev) `3.13.5`+
-- Visual Studio 2022 with **Desktop development with C++**
-- *Optional:* [Inno Setup](https://jrsoftware.org/isinfo.php) (to compile the Windows installer EXE)
+**Common prerequisites:** [Flutter SDK](https://flutter.dev) `3.47.7`+ (stable) and [Dart SDK](https://dart.dev) `3.13.5`+.
 
----
-
-## ▶️ Build & Run on Windows
-
+### Windows
+Requires Visual Studio 2022 with **Desktop development with C++** (optional: [Inno Setup](https://jrsoftware.org/isinfo.php) for the installer).
 ```powershell
-# 1. Fetch dependencies
 cd app
 flutter pub get
-
-# 2. Run in development mode
 flutter run -d windows
-
-# 3. Build Release executable
 flutter build windows --release
 ```
+Output: `app/build/windows/x64/runner/Release/omdashare.exe`
 
-The standalone executable and bundled runtime files are output to:
+To build the Windows installer, open [`scripts/windows_installer.iss`](scripts/windows_installer.iss) in Inno Setup Compiler and click **Build**.
 
-```text
-app/build/windows/x64/runner/Release/omdashare.exe
+### Linux
+Install build dependencies (Ubuntu/Debian):
+```bash
+sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libnotify-dev libsecret-1-dev libjsoncpp-dev
+cd app
+flutter config --enable-linux-desktop
+flutter pub get
+flutter build linux --release
 ```
+Output: `app/build/linux/x64/release/bundle/`
 
-### Build Windows Installer (Optional)
-
-1. Run `flutter build windows --release` inside `app/`.
-2. Open [`scripts/windows_installer.iss`](scripts/windows_installer.iss) in **Inno Setup Compiler** and click **Build**.
-3. The installer is generated at `scripts/Output/OmdaShare-Setup-1.0.0.exe`.
+### macOS
+Requires Xcode command-line tools.
+```bash
+cd app
+flutter config --enable-macos-desktop
+flutter pub get
+flutter build macos --release
+```
+Output: `app/build/macos/Build/Products/Release/OmdaShare.app`
 
 ---
 
 ## 🧪 Tests & Benchmarks
 
-```powershell
+```bash
 cd app
 
 # Static analysis

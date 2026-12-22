@@ -5,6 +5,18 @@ All notable changes to **OmdaShare (Windows Desktop)** will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-22
+
+### Added
+- Native **Linux** desktop support (`app/linux/`, `OmdaShare-<version>-linux-x64.tar.gz`).
+- Native **macOS** desktop support (`app/macos/`, `OmdaShare-<version>-macos.zip`) with App Sandbox network & file entitlements, `NSLocalNetworkUsageDescription`, and OmdaShare AppIcon assets.
+- Cross-platform GitHub Actions CI & automated Release workflow building **Windows**, **Linux**, and **macOS** in parallel with a unified `SHA256SUMS.txt`.
+
+### Changed
+- Replaced `open_filex` on desktop with native system openers (`cmd /c start`, `open`, `xdg-open`).
+- Removed mobile-only dependencies (`mobile_scanner`, `permission_handler`, `open_filex`) — 8 fewer dependencies and a leaner desktop build.
+- Removed unused camera scanner code from `QrScannerScreen` on desktop.
+
 ## [1.0.1] - 2026-12-22
 
 ### Fixed

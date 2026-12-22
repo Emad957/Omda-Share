@@ -1,4 +1,4 @@
-name: Release Windows
+name: Release Desktop
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and attach artifacts to (e.g. v1.0.1)'
+        description: 'Existing tag to build and attach artifacts to (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Publish Windows Release
+  windows:
+    name: Build Windows (Installer + Portable)
     runs-on: windows-latest
 
     steps:
@@ -28,7 +28,6 @@ jobs:
           $ver = $tag.TrimStart('v')
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
-          Write-Host "Release tag: $tag (version: $ver)"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,25 +67,22 @@ jobs:
           }
           "ISCC=$iscc" >> $env:GITHUB_ENV
 
-      - name: Build Installer, Portable ZIP & SHA256SUMS
+      - name: Package Windows Installer & Portable ZIP
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $relDir = "app\build\windows\x64\runner\Release"
-          $outDir = "scripts\Output"
+          $outDir = "dist"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          # Clean any accidental logs
           Get-ChildItem $relDir -Recurse -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force
 
-          # Compile Inno Setup installer (override version/output filename from tag)
           & "$env:ISCC" "/DMyAppVersion=$ver" "scripts\windows_installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $setupExe = "$outDir\OmdaShare-Setup-$ver.exe"
-          $zipPath = "$outDir\OmdaShare-$ver-windows-x64-portable.zip"
+          Copy-Item "scripts\Output\OmdaShare-Setup-$ver.exe" "$outDir\OmdaShare-Setup-$ver.exe" -Force
 
-          # Create portable ZIP
+          $zipPath = "$outDir\OmdaShare-$ver-windows-x64-portable.zip"
           $tmp = "$outDir\_portable_tmp\OmdaShare"
           New-Item -ItemType Directory -Path $tmp -Force | Out-Null
           Copy-Item "$relDir\*" $tmp -Recurse -Force
@@ -94,21 +90,167 @@ jobs:
           [System.IO.Compression.ZipFile]::CreateFromDirectory("$outDir\_portable_tmp", $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
           Remove-Item -Recurse -Force "$outDir\_portable_tmp"
 
-          # Generate SHA256SUMS.txt
-          $h1 = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $h2 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sums = "$h1  OmdaShare-Setup-$ver.exe`n$h2  OmdaShare-$ver-windows-x64-portable.zip`n"
-          [System.IO.File]::WriteAllText("$outDir\SHA256SUMS.txt", $sums, [System.Text.UTF8Encoding]::new($false))
-
           Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          retention-days: 3
+
+  linux:
+    name: Build Linux (tar.gz)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libnotify-dev libstdc++-12-dev libsecret-1-dev libjsoncpp-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: 'stable'
+          cache: true
+
+      - name: Enable Linux desktop
+        working-directory: app
+        run: flutter config --enable-linux-desktop
+
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build Linux Release
+        working-directory: app
+        run: flutter build linux --release
+
+      - name: Package Linux tar.gz
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          tar -czf "dist/OmdaShare-${VER}-linux-x64.tar.gz" -C app/build/linux/x64/release/bundle .
+          ls -lh dist/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+          retention-days: 3
+
+  macos:
+    name: Build macOS (ZIP)
+    runs-on: macos-latest
+
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: 'stable'
+          cache: true
+
+      - name: Enable macOS desktop
+        working-directory: app
+        run: flutter config --enable-macos-desktop
+
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build macOS Release
+        working-directory: app
+        run: flutter build macos --release
+
+      - name: Package macOS ZIP
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent app/build/macos/Build/Products/Release/OmdaShare.app "dist/OmdaShare-${VER}-macos.zip"
+          ls -lh dist/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          retention-days: 3
+
+  publish:
+    name: Publish Unified GitHub Release
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine release tag & version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum OmdaShare-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: OmdaShare ${{ steps.meta.outputs.tag }} — Windows Desktop
+          name: OmdaShare ${{ steps.meta.outputs.tag }} — Windows, Linux & macOS
           generate_release_notes: true
+          make_latest: true
           files: |
-            scripts/Output/OmdaShare-Setup-${{ steps.meta.outputs.version }}.exe
-            scripts/Output/OmdaShare-${{ steps.meta.outputs.version }}-windows-x64-portable.zip
-            scripts/Output/SHA256SUMS.txt
+            release-assets/*
