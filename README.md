@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ OmdaShare (عمدة شير)
+# ⚡ OmdaShare 
 
 **Ultra-Fast, End-to-End Encrypted Local P2P File Transfer for Windows Desktop**
 
