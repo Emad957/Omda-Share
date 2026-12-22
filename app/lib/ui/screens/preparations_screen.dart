@@ -1,6 +1,5 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:permission_handler/permission_handler.dart';
 import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
 import '../widgets/app_ui.dart';
@@ -135,25 +134,9 @@ class _PreparationsScreenState extends State<PreparationsScreen>
     switch (type) {
       case PrerequisiteType.wifi:
       case PrerequisiteType.locationService:
-        break;
       case PrerequisiteType.nearbyPermission:
-        await [
-          Permission.nearbyWifiDevices,
-          Permission.location,
-        ].request();
-        await _refreshPrerequisites();
-        break;
       case PrerequisiteType.cameraPermission:
-        await Permission.camera.request();
-        await _refreshPrerequisites();
-        break;
       case PrerequisiteType.storagePermission:
-        final res = await Permission.storage.request();
-        if (!res.isGranted) {
-          try {
-            await Permission.manageExternalStorage.request();
-          } catch (_) {}
-        }
         await _refreshPrerequisites();
         break;
     }

@@ -1,5 +1,5 @@
 name: omdashare
-description: "Ultra-fast, end-to-end encrypted local P2P file transfer for Windows Desktop."
+description: "Ultra-fast, end-to-end encrypted local P2P file transfer for Windows, Linux, and macOS."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -40,14 +40,11 @@ dependencies:
   path: ^1.9.1
   crypto: ^3.0.8
   qr_flutter: ^4.1.0
-  mobile_scanner: ^7.5.0
   file_picker: ^13.3.2
   intl: ^0.20.3
   archive: ^4.6.0
   shared_preferences: ^2.5.6
   device_info_plus: ^13.3.0
-  permission_handler: ^13.0.2
-  open_filex: ^5.0.0
   convert: ^3.1.2
   cryptography: ^2.9.0
   cryptography_flutter: ^2.3.4

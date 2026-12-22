@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
-import 'package:permission_handler/permission_handler.dart';
 import '../../controllers/transfer_controller.dart';
 import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
@@ -182,18 +181,6 @@ class _SendPickerScreenState extends State<SendPickerScreen>
       case PickerTab.contacts:
         if (_contacts == null) {
           setState(() => _isLoading = true);
-          var status = await Permission.contacts.status;
-          if (!status.isGranted) {
-            status = await Permission.contacts.request();
-          }
-          if (!mounted) return;
-          if (!status.isGranted) {
-            setState(() {
-              _contactsPermissionDenied = true;
-              _isLoading = false;
-            });
-            return;
-          }
           _contactsPermissionDenied = false;
           final items = await MediaDiscoveryService.fetchContacts();
           if (mounted) setState(() { _contacts = items; _isLoading = false; });

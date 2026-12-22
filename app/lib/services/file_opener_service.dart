@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import '../core/app_strings.dart';
 import '../core/logger.dart';
@@ -53,17 +52,8 @@ class FileOpenerService {
           await Process.run('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', filePath]);
           return FileOpenStatus.opened;
         }
-
-        final res = await OpenFilex.open(filePath);
-        if (res.type == ResultType.done) {
-          return FileOpenStatus.opened;
-        } else if (res.type == ResultType.fileNotFound) {
-          return FileOpenStatus.fileNotFound;
-        } else {
-          // Fallback to ShellExecute via explorer or OpenAs
-          await Process.run('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', filePath]);
-          return FileOpenStatus.opened;
-        }
+        await Process.run('cmd', ['/c', 'start', '', filePath]);
+        return FileOpenStatus.opened;
       } else if (Platform.isMacOS) {
         await Process.run('open', [filePath]);
         return FileOpenStatus.opened;
@@ -71,8 +61,7 @@ class FileOpenerService {
         await Process.run('xdg-open', [filePath]);
         return FileOpenStatus.opened;
       } else {
-        await OpenFilex.open(filePath);
-        return FileOpenStatus.opened;
+        return FileOpenStatus.error;
       }
     } catch (e, st) {
       AppLogger.error('Failed to open file: $filePath', e, st);

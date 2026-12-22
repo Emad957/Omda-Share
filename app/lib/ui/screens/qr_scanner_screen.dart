@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
-import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:zxing2/qrcode.dart';
 import '../../controllers/transfer_controller.dart';
 import '../../core/app_strings.dart';
@@ -76,14 +75,9 @@ class QrScannerScreen extends StatefulWidget {
   State<QrScannerScreen> createState() => _QrScannerScreenState();
 }
 
-class _QrScannerScreenState extends State<QrScannerScreen>
-    with SingleTickerProviderStateMixin {
-  MobileScannerController? _scannerController;
-  AnimationController? _animController;
-
+class _QrScannerScreenState extends State<QrScannerScreen> {
   bool _isProcessing = false;
   String _statusMessage = '';
-  bool _torchActive = false;
 
   // Desktop manual/fallback controllers
   final _ipController = TextEditingController();
@@ -92,45 +86,13 @@ class _QrScannerScreenState extends State<QrScannerScreen>
   final _jsonController = TextEditingController();
   int _desktopModeIndex = 0; // 0: Nearby/Upload, 1: Mobile Wi-Fi, 2: Manual IP/Code
 
-  bool get _hasCameraScanner => Platform.isAndroid || Platform.isIOS;
-
-  @override
-  void initState() {
-    super.initState();
-    if (_hasCameraScanner) {
-      _scannerController = MobileScannerController(
-        detectionSpeed: DetectionSpeed.normal,
-        facing: CameraFacing.back,
-        torchEnabled: false,
-      );
-      _animController = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1800),
-      )..repeat(reverse: true);
-    }
-  }
-
   @override
   void dispose() {
-    _animController?.dispose();
-    _scannerController?.dispose();
     _ipController.dispose();
     _ssidController.dispose();
     _passController.dispose();
     _jsonController.dispose();
     super.dispose();
-  }
-
-  Future<void> _handleBarcodeDetected(BarcodeCapture capture) async {
-    if (_isProcessing) return;
-
-    for (final barcode in capture.barcodes) {
-      final raw = barcode.rawValue;
-      if (raw == null || raw.isEmpty) continue;
-      if (await _tryProcessRawQrPayload(raw)) {
-        break;
-      }
-    }
   }
 
   Future<bool> _tryProcessRawQrPayload(String raw) async {
@@ -331,214 +293,7 @@ class _QrScannerScreenState extends State<QrScannerScreen>
   Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
     final filesCount = widget.controller.selectedFiles.length;
-
-    if (!_hasCameraScanner) {
-      return _buildDesktopConnectView(context, strings, filesCount);
-    }
-
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // ── Camera Feed ───────────────────────────────────
-          MobileScanner(
-            controller: _scannerController!,
-            onDetect: _handleBarcodeDetected,
-          ),
-
-          // ── Viewfinder Overlay ────────────────────────────
-          AnimatedBuilder(
-            animation: _animController!,
-            builder: (context, _) {
-              return CustomPaint(
-                painter: _ScannerOverlayPainter(
-                  progress: _animController!.value,
-                  isProcessing: _isProcessing,
-                ),
-              );
-            },
-          ),
-
-          // ── Top Bar ───────────────────────────────────────
-          SafeArea(
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Row(
-                  children: [
-                    Container(
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: IconButton(
-                        icon: const AppBackIcon(
-                          color: Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () => Navigator.pop(context),
-                      ),
-                    ),
-                    const Spacer(),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Text(
-                        strings.filesSelectedLabel(filesCount),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    const Spacer(),
-                    Container(
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: IconButton(
-                        icon: Icon(
-                          _torchActive ? Icons.flash_on_rounded : Icons.flash_off_rounded,
-                          color: _torchActive ? Colors.yellow : Colors.white,
-                          size: 20,
-                        ),
-                        onPressed: () async {
-                          await _scannerController?.toggleTorch();
-                          setState(() {
-                            _torchActive = !_torchActive;
-                          });
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // ── Bottom Instructions ───────────────────────────
-          SafeArea(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.15),
-                      width: 1,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: AppTheme.primaryColor.withValues(alpha: 0.25),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.qr_code_scanner_rounded,
-                          color: AppTheme.primaryLight,
-                          size: 22,
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Text(
-                          strings.pointCameraAtQr,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w600,
-                            height: 1.35,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-          // ── Connecting Modal Overlay ──────────────────────
-          if (_isProcessing)
-            Container(
-              color: Colors.black.withValues(alpha: 0.75),
-              child: Center(
-                child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 32),
-                  padding: const EdgeInsets.all(28),
-                  decoration: BoxDecoration(
-                    color: AppTheme.darkCard,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(
-                      color: AppTheme.primaryColor.withValues(alpha: 0.4),
-                      width: 1.5,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: AppTheme.primaryColor.withValues(alpha: 0.2),
-                        blurRadius: 30,
-                        spreadRadius: 2,
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(
-                        width: 48,
-                        height: 48,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 3.5,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            AppTheme.primaryColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Text(
-                        _statusMessage,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        strings.acceptSystemPromptHint,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: AppTheme.darkMuted,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
+    return _buildDesktopConnectView(context, strings, filesCount);
   }
 
   Widget _buildDesktopConnectView(
@@ -912,134 +667,4 @@ class _QrScannerScreenState extends State<QrScannerScreen>
       ),
     );
   }
-}
-
-/// Draws the darkened scanner frame, 4 corner brackets, and animated laser line
-class _ScannerOverlayPainter extends CustomPainter {
-  final double progress;
-  final bool isProcessing;
-
-  _ScannerOverlayPainter({
-    required this.progress,
-    required this.isProcessing,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const boxSize = 260.0;
-    final left = (size.width - boxSize) / 2;
-    final top = (size.height - boxSize) / 2 - 20;
-    final rect = Rect.fromLTWH(left, top, boxSize, boxSize);
-
-    // Darkened surrounding background
-    final bgPath = Path()
-      ..addRect(Rect.fromLTWH(0, 0, size.width, size.height))
-      ..addRRect(RRect.fromRectAndRadius(rect, const Radius.circular(20)))
-      ..fillType = PathFillType.evenOdd;
-
-    canvas.drawPath(
-      bgPath,
-      Paint()..color = Colors.black.withValues(alpha: 0.55),
-    );
-
-    // 4 Corner brackets
-    final cornerPaint = Paint()
-      ..color = isProcessing ? AppTheme.successColor : AppTheme.primaryLight
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.0
-      ..strokeCap = StrokeCap.round;
-
-    const cornerLen = 28.0;
-    const r = 16.0;
-
-    // Top-Left
-    final tl = Path()
-      ..moveTo(left, top + cornerLen)
-      ..lineTo(left, top + r)
-      ..arcToPoint(Offset(left + r, top), radius: const Radius.circular(r))
-      ..lineTo(left + cornerLen, top);
-    canvas.drawPath(tl, cornerPaint);
-
-    // Top-Right
-    final tr = Path()
-      ..moveTo(left + boxSize - cornerLen, top)
-      ..lineTo(left + boxSize - r, top)
-      ..arcToPoint(
-        Offset(left + boxSize, top + r),
-        radius: const Radius.circular(r),
-      )
-      ..lineTo(left + boxSize, top + cornerLen);
-    canvas.drawPath(tr, cornerPaint);
-
-    // Bottom-Left
-    final bl = Path()
-      ..moveTo(left, top + boxSize - cornerLen)
-      ..lineTo(left, top + boxSize - r)
-      ..arcToPoint(
-        Offset(left + r, top + boxSize),
-        radius: const Radius.circular(r),
-        clockwise: false,
-      )
-      ..lineTo(left + cornerLen, top + boxSize);
-    canvas.drawPath(bl, cornerPaint);
-
-    // Bottom-Right
-    final br = Path()
-      ..moveTo(left + boxSize - cornerLen, top + boxSize)
-      ..lineTo(left + boxSize - r, top + boxSize)
-      ..arcToPoint(
-        Offset(left + boxSize, top + boxSize - r),
-        radius: const Radius.circular(r),
-        clockwise: false,
-      )
-      ..lineTo(left + boxSize, top + boxSize - cornerLen);
-    canvas.drawPath(br, cornerPaint);
-
-    // Animated laser scan line with soft glowing trail
-    if (!isProcessing) {
-      final lineY = top + 12 + (progress * (boxSize - 24));
-
-      // 1. Soft vertical glow gradient
-      final glowPaint = Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            AppTheme.primaryLight.withValues(alpha: 0.28),
-            Colors.transparent,
-          ],
-        ).createShader(Rect.fromLTWH(left + 6, lineY, boxSize - 12, 22))
-        ..style = PaintingStyle.fill;
-
-      canvas.drawRect(
-        Rect.fromLTWH(left + 6, lineY, boxSize - 12, 22),
-        glowPaint,
-      );
-
-      // 2. Crisp laser line
-      final laserPaint = Paint()
-        ..shader = const LinearGradient(
-          colors: [
-            Colors.transparent,
-            AppTheme.primaryLight,
-            Colors.white,
-            AppTheme.primaryLight,
-            Colors.transparent,
-          ],
-        ).createShader(Rect.fromLTWH(left, lineY - 1, boxSize, 3))
-        ..strokeWidth = 3.0
-        ..strokeCap = StrokeCap.round;
-
-      canvas.drawLine(
-        Offset(left + 8, lineY),
-        Offset(left + boxSize - 8, lineY),
-        laserPaint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _ScannerOverlayPainter oldDelegate) =>
-      oldDelegate.progress != progress ||
-      oldDelegate.isProcessing != isProcessing;
 }
