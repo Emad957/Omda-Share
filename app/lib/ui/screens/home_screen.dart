@@ -9,7 +9,6 @@ import '../../domain/models/transfer_session.dart';
 import '../../services/windows_firewall_service.dart';
 import '../dialogs/clipboard_beam_sheet.dart';
 import '../dialogs/connect_guide_sheet.dart';
-import '../dialogs/inbound_approval_dialog.dart';
 import '../widgets/app_layout.dart';
 import '../widgets/app_ui.dart';
 import 'paired_session_screen.dart';
@@ -34,9 +33,6 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   bool _firewallConfigured = true;
   bool _checkingFirewall = false;
-
-  /// Guards against re-showing the approval dialog on every rebuild.
-  bool _approvalDialogShown = false;
 
   late final AnimationController _heroAnim;
   late final Animation<double> _heroFade;
@@ -111,27 +107,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
-        if (widget.controller.hasPendingApproval &&
-            widget.controller.pendingManifest != null &&
-            !_approvalDialogShown) {
-          _approvalDialogShown = true;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            InboundApprovalDialog.show(
-              context,
-              widget.controller,
-              widget.controller.pendingManifest!,
-            ).whenComplete(() {
-              if (mounted) setState(() => _approvalDialogShown = false);
-            });
-          });
-        } else if (!widget.controller.hasPendingApproval) {
-          _approvalDialogShown = false;
-        }
-
-        // Someone scanned our QR and is waiting for us to send them files.
-        // The controller prompts from the root navigator so this works from
-        // any screen, including the QR dialog itself.
+        // Someone scanned our QR or is sending us files.
+        // TransferController owns presenting InboundApprovalDialog from the
+        // root navigator so this works from any screen without rebuild races.
         final activeSession = widget.controller.activeSession;
         final peers = widget.controller.discoveredPeers;
 
@@ -320,7 +298,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Future<void> _testPeerReachability(DeviceInfo peer) async {
-    final ip = peer.ipAddresses.isNotEmpty ? peer.ipAddresses.first : '127.0.0.1';
+    if (peer.ipAddresses.isEmpty) return;
+    final ip = peer.ipAddresses.first;
     final s = AppStrings.of(context);
     final results = await widget.controller.testPeerPorts(ip);
     if (!mounted) return;
@@ -537,7 +516,7 @@ class _ActiveTransferRow extends StatelessWidget {
         ? '${FormatUtils.formatSpeed(session.currentSpeedBytesPerSec)} · '
             '${FormatUtils.formatBytes(session.transferredBytes)} / '
             '${FormatUtils.formatBytes(session.totalBytes)}'
-        : '${strings.filesCountLabel(session.totalFiles)} · ${FormatUtils.formatBytes(session.totalBytes)}';
+        : '${strings.filesCountLabel(session.totalFiles)} · \u2066${FormatUtils.formatBytes(session.totalBytes)}\u2069';
 
     return AppCard(
       onTap: onTap,
@@ -562,15 +541,25 @@ class _ActiveTransferRow extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 2),
-                UnitText(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: AppTheme.mutedLight,
-                  ),
-                ),
+                running
+                    ? UnitText(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.mutedLight,
+                        ),
+                      )
+                    : Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.mutedLight,
+                        ),
+                      ),
               ],
             ),
           ),

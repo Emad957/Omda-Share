@@ -71,11 +71,12 @@ class NotificationService {
           ? s.notifSentBody(fileCount, sizeFormatted, peerName)
           : s.notifReceivedBody(fileCount, sizeFormatted, peerName);
 
+      final hasFolder = openFolderPath != null && openFolderPath.isNotEmpty;
       final notification = LocalNotification(
         title: 'OmdaShare • $title',
         body: body,
         silent: false,
-        actions: openFolderPath != null
+        actions: hasFolder
             ? [
                 LocalNotificationAction(
                   text: s.openFolder,
@@ -85,13 +86,13 @@ class NotificationService {
       );
 
       notification.onClick = () {
-        if (openFolderPath != null) {
+        if (hasFolder) {
           FileOpenerService.openFolder(openFolderPath);
         }
       };
 
       notification.onClickAction = (actionIndex) {
-        if (openFolderPath != null && actionIndex == 0) {
+        if (hasFolder && actionIndex == 0) {
           FileOpenerService.openFolder(openFolderPath);
         }
       };
@@ -130,6 +131,7 @@ class NotificationService {
   }
 
   static String _formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';

@@ -8,9 +8,9 @@ import '../../core/app_theme.dart';
 import '../../core/constants.dart';
 import '../../core/logger.dart';
 import '../../domain/models/device_info.dart';
-import '../../domain/models/wifi_band_info.dart';
 import '../../services/settings_service.dart';
 import '../../services/system_share_service.dart';
+import '../../domain/models/wifi_band_info.dart';
 import '../../transports/lan/network_interface_helper.dart';
 import '../widgets/app_ui.dart';
 import 'send_picker_screen.dart';
@@ -19,7 +19,7 @@ import 'web_share_screen.dart';
 /// Settings — one card of personal choices and one card of ways to get files
 /// across, each row a label with its current value on the trailing edge.
 /// No section headers and no descriptions: the value speaks for itself.
-class SettingsScreen extends StatelessWidget {
+class SettingsScreen extends StatefulWidget {
   final TransferController controller;
 
   /// When true the screen is rendered inside [MainShell] and draws its own
@@ -33,18 +33,32 @@ class SettingsScreen extends StatelessWidget {
   });
 
   @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  late Future<String> _saveDirFuture;
+
+  TransferController get controller => widget.controller;
+  bool get embedded => widget.embedded;
+
+  @override
+  void initState() {
+    super.initState();
+    _saveDirFuture = controller.storageService.getSaveDirectory();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final strings = AppStrings.of(context);
     final settings = controller.settingsService;
 
     return ListenableBuilder(
-      listenable: settings,
+      listenable: Listenable.merge([settings, controller]),
       builder: (context, _) {
         final deviceName =
             controller.myDevice?.name ?? strings.unnamedDevice;
-        final ip = controller.myDevice?.ipAddresses.isNotEmpty == true
-            ? controller.myDevice!.ipAddresses.first
-            : null;
+        final ip = controller.myDevice?.ipAddresses.firstOrNull;
         final themeLabel = settings.themeMode == ThemeMode.dark
             ? strings.darkTheme
             : settings.themeMode == ThemeMode.light
@@ -86,7 +100,7 @@ class SettingsScreen extends StatelessWidget {
                     onTap: () => _showThemeDialog(context, settings, strings),
                   ),
                   FutureBuilder<String>(
-                    future: controller.storageService.getSaveDirectory(),
+                    future: _saveDirFuture,
                     builder: (context, snapshot) {
                       final dir = snapshot.data ?? 'Downloads/OmdaShare';
                       return AppRow(
@@ -100,6 +114,12 @@ class SettingsScreen extends StatelessWidget {
                               .getDirectoryPath();
                           if (selected != null) {
                             await controller.updateSaveDirectory(selected);
+                            if (mounted) {
+                              setState(() {
+                                _saveDirFuture = controller.storageService
+                                    .getSaveDirectory();
+                              });
+                            }
                           }
                         },
                       );
@@ -339,47 +359,52 @@ class SettingsScreen extends StatelessWidget {
             ),
           ],
         ),
-        content: SizedBox(
-          width: double.maxFinite,
-          height: 380,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (AppLogger.logFilePath != null)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: SelectableText(
-                    AppLogger.logFilePath!,
-                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 520,
+            maxHeight: (MediaQuery.sizeOf(ctx).height * 0.55).clamp(180.0, 380.0),
+          ),
+          child: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (AppLogger.logFilePath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: SelectableText(
+                      AppLogger.logFilePath!,
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                  ),
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF141414),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: ListView.builder(
+                      itemCount: recentLogs.length,
+                      itemBuilder: (context, i) {
+                        final entry = recentLogs[i];
+                        final isErr = entry.level == LogLevel.error;
+                        return Text(
+                          entry.format(),
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: isErr
+                                ? Colors.redAccent
+                                : Colors.greenAccent.shade400,
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF141414),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: ListView.builder(
-                    itemCount: recentLogs.length,
-                    itemBuilder: (context, i) {
-                      final entry = recentLogs[i];
-                      final isErr = entry.level == LogLevel.error;
-                      return Text(
-                        entry.format(),
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 11,
-                          color: isErr
-                              ? Colors.redAccent
-                              : Colors.greenAccent.shade400,
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         actions: [
@@ -400,10 +425,11 @@ class SettingsScreen extends StatelessWidget {
 
     Future<void> runCheck(StateSetter setSt, BuildContext ctx) async {
       setSt(() => isChecking = true);
+      const enabled = true;
       await controller.refreshPhysicalLinkInfo();
       if (!ctx.mounted) return;
       setSt(() {
-        wifiEnabled = true;
+        wifiEnabled = enabled;
         info = controller.wifiBandInfo;
         isChecking = false;
       });
@@ -593,251 +619,37 @@ class SettingsScreen extends StatelessWidget {
 
   void _showNetworkDiagnosticsDialog(
       BuildContext context, AppStrings strings) {
-    final ipController = TextEditingController(
-      text: controller.discoveredPeers.isNotEmpty
-          ? controller.discoveredPeers.first.ipAddresses.first
-          : '',
-    );
-
-    showDialog(
+    final initialIp = controller.discoveredPeers.firstOrNull?.ipAddresses.firstOrNull ?? '';
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(strings.checkConnectionTitle),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              strings.otherDeviceIpHint,
-              style: const TextStyle(fontSize: 13, color: AppTheme.mutedLight),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: ipController,
-              autofocus: true,
-              textDirection: TextDirection.ltr,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(hintText: '192.168.1.20'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(strings.cancel),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final ip = ipController.text.trim();
-              if (ip.isEmpty) return;
-              Navigator.pop(ctx);
-              final results = await controller.testPeerPorts(ip);
-              if (!context.mounted) return;
-              await showDialog<void>(
-                context: context,
-                builder: (c) {
-                  final p1 = results[53318];
-                  final p2 = results[53319];
-                  Widget line(String label, int port, dynamic r) {
-                    final ok = r?.reachable == true;
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Row(
-                        children: [
-                          Icon(
-                            ok
-                                ? Icons.check_circle_rounded
-                                : Icons.cancel_rounded,
-                            size: 18,
-                            color: ok
-                                ? AppTheme.successColor
-                                : AppTheme.errorColor,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text('$label · $port',
-                                style: const TextStyle(fontSize: 14)),
-                          ),
-                          Text(
-                            ok ? '${r?.latencyMs ?? 0} ms' : '—',
-                            style: const TextStyle(
-                              fontSize: 13,
-                              color: AppTheme.mutedLight,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }
-
-                  return AlertDialog(
-                    title: Text(ip, style: const TextStyle(fontSize: 16)),
-                    content: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        line(strings.transferLabel, 53318, p1),
-                        line(strings.browserLabel, 53319, p2),
-                      ],
-                    ),
-                    actions: [
-                      ElevatedButton(
-                        onPressed: () => Navigator.pop(c),
-                        child: Text(strings.done),
-                      ),
-                    ],
-                  );
-                },
-              );
-            },
-            child: Text(strings.checkBtn),
-          ),
-        ],
+      builder: (_) => _NetworkDiagnosticsDialog(
+        controller: controller,
+        strings: strings,
+        initialIp: initialIp,
       ),
     );
   }
 
   void _showSpeedTestDialog(BuildContext context, AppStrings strings) {
-    final ipController = TextEditingController();
-    if (controller.discoveredPeers.isNotEmpty) {
-      ipController.text = controller.discoveredPeers.first.ipAddresses.first;
-    }
-
-    bool isTesting = false;
-    double? resultMbSec;
-    String? errorMessage;
-
-    showDialog(
+    final initialIp = controller.discoveredPeers.firstOrNull?.ipAddresses.firstOrNull ?? '';
+    showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setSt) {
-          return AlertDialog(
-            title: Text(
-              strings.networkBenchmark,
-              style: const TextStyle(fontSize: 17),
-            ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  strings.benchmarkSubtitle,
-                  style: const TextStyle(
-                      fontSize: 13, color: AppTheme.mutedLight),
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: ipController,
-                  textDirection: TextDirection.ltr,
-                  enabled: !isTesting,
-                  decoration: const InputDecoration(hintText: '192.168.1.20'),
-                ),
-                if (isTesting) ...[
-                  const SizedBox(height: 18),
-                  const Center(
-                    child: SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2.2),
-                    ),
-                  ),
-                ],
-                if (resultMbSec != null) ...[
-                  const SizedBox(height: 18),
-                  UnitText(
-                    '${resultMbSec!.toStringAsFixed(1)} MB/s · '
-                    '${(resultMbSec! * 8).toStringAsFixed(0)} Mbps',
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                      color: AppTheme.primaryColor,
-                    ),
-                  ),
-                ],
-                if (errorMessage != null) ...[
-                  const SizedBox(height: 14),
-                  Text(
-                    errorMessage!,
-                    style: const TextStyle(
-                        color: AppTheme.errorColor, fontSize: 12),
-                  ),
-                ],
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: isTesting ? null : () => Navigator.pop(ctx),
-                child: Text(strings.close),
-              ),
-              if (!isTesting && resultMbSec == null)
-                ElevatedButton(
-                  onPressed: () async {
-                    final ip = ipController.text.trim();
-                    if (ip.isEmpty) return;
-                    setSt(() {
-                      isTesting = true;
-                      errorMessage = null;
-                    });
-                    try {
-                      final target = DeviceInfo(
-                        id: 'speed_test_target',
-                        name: 'Peer',
-                        deviceType: DeviceType.unknown,
-                        ipAddresses: [ip],
-                        port: AppConstants.defaultTransferPort,
-                        os: 'unknown',
-                      );
-                      final speed = await controller.runLinkSpeedTest(target);
-                      setSt(() {
-                        isTesting = false;
-                        resultMbSec = speed;
-                      });
-                    } catch (e) {
-                      setSt(() {
-                        isTesting = false;
-                        errorMessage = e.toString();
-                      });
-                    }
-                  },
-                  child: Text(strings.startBtn),
-                ),
-            ],
-          );
-        },
+      barrierDismissible: false,
+      builder: (_) => _SpeedTestDialog(
+        controller: controller,
+        strings: strings,
+        initialIp: initialIp,
       ),
     );
   }
 
   void _showEditDeviceNameDialog(BuildContext context, AppStrings strings) {
-    final textController =
-        TextEditingController(text: controller.myDevice?.name);
-    showDialog(
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(strings.deviceNameTitle,
-            style: const TextStyle(fontSize: 17)),
-        content: TextField(
-          controller: textController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'Omda',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(strings.cancel),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              final newName = textController.text.trim();
-              if (newName.isEmpty) return;
-              await controller.deviceInfoService.updateCustomName(newName);
-              if (!ctx.mounted) return;
-              Navigator.pop(ctx);
-            },
-            child: Text(strings.save),
-          ),
-        ],
+      builder: (_) => _EditDeviceNameDialog(
+        controller: controller,
+        strings: strings,
+        initialName: controller.myDevice?.name ?? '',
       ),
     );
   }
@@ -928,16 +740,430 @@ Future<void> showHotspotConnectSheet(
       await NetworkInterfaceHelper.getDefaultGatewayIPv4() ?? '';
   if (!context.mounted) return;
   final strings = AppStrings.of(context);
-  final myIp = controller.myDevice?.ipAddresses.isNotEmpty == true
-      ? controller.myDevice!.ipAddresses.first
-      : null;
-  final ipController = TextEditingController(text: gateway);
+  final myIp = controller.myDevice?.ipAddresses.firstOrNull;
+  final parentNav = Navigator.of(context);
 
   await showDialog<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(strings.directConnect,
-          style: const TextStyle(fontSize: 17)),
+    builder: (_) => _HotspotConnectDialog(
+      controller: controller,
+      strings: strings,
+      initialIp: gateway,
+      myIp: myIp,
+      parentNav: parentNav,
+    ),
+  );
+}
+
+class _NetworkDiagnosticsDialog extends StatefulWidget {
+  final TransferController controller;
+  final AppStrings strings;
+  final String initialIp;
+
+  const _NetworkDiagnosticsDialog({
+    required this.controller,
+    required this.strings,
+    required this.initialIp,
+  });
+
+  @override
+  State<_NetworkDiagnosticsDialog> createState() =>
+      _NetworkDiagnosticsDialogState();
+}
+
+class _NetworkDiagnosticsDialogState extends State<_NetworkDiagnosticsDialog> {
+  late final TextEditingController _ipController;
+  bool _checking = false;
+  String? _checkedIp;
+  Map<int, dynamic>? _results;
+
+  @override
+  void initState() {
+    super.initState();
+    _ipController = TextEditingController(text: widget.initialIp);
+  }
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runCheck() async {
+    if (_checking) return;
+    final ip = _ipController.text.trim();
+    if (ip.isEmpty) return;
+    setState(() {
+      _checking = true;
+      _results = null;
+      _checkedIp = ip;
+    });
+    try {
+      final res = await widget.controller.testPeerPorts(ip);
+      if (!mounted) return;
+      setState(() {
+        _results = res;
+        _checking = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _results = const {};
+        _checking = false;
+      });
+    }
+  }
+
+  Widget _line(String label, int port, dynamic r) {
+    final ok = r?.reachable == true;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          Icon(
+            ok ? Icons.check_circle_rounded : Icons.cancel_rounded,
+            size: 18,
+            color: ok ? AppTheme.successColor : AppTheme.errorColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('$label · $port', style: const TextStyle(fontSize: 14)),
+          ),
+          UnitText(
+            ok ? '${r?.latencyMs ?? 0} ms' : '—',
+            style: const TextStyle(
+              fontSize: 13,
+              color: AppTheme.mutedLight,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = widget.strings;
+    final results = _results;
+    return PopScope(
+      canPop: !_checking,
+      child: AlertDialog(
+        title: Text(
+          results != null && _checkedIp != null
+              ? _checkedIp!
+              : strings.checkConnectionTitle,
+          style: const TextStyle(fontSize: 16),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (results == null) ...[
+              Text(
+                strings.otherDeviceIpHint,
+                style:
+                    const TextStyle(fontSize: 13, color: AppTheme.mutedLight),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _ipController,
+                autofocus: true,
+                enabled: !_checking,
+                textDirection: TextDirection.ltr,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(hintText: '192.168.1.20'),
+              ),
+              if (_checking) ...[
+                const SizedBox(height: 16),
+                const Center(
+                  child: SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.2),
+                  ),
+                ),
+              ],
+            ] else ...[
+              _line(strings.transferLabel, 53318, results[53318]),
+              _line(strings.browserLabel, 53319, results[53319]),
+            ],
+          ],
+        ),
+        actions: results == null
+            ? [
+                TextButton(
+                  onPressed: _checking ? null : () => Navigator.pop(context),
+                  child: Text(strings.cancel),
+                ),
+                ElevatedButton(
+                  onPressed: _checking ? null : _runCheck,
+                  child: Text(strings.checkBtn),
+                ),
+              ]
+            : [
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: Text(strings.done),
+                ),
+              ],
+      ),
+    );
+  }
+}
+
+class _SpeedTestDialog extends StatefulWidget {
+  final TransferController controller;
+  final AppStrings strings;
+  final String initialIp;
+
+  const _SpeedTestDialog({
+    required this.controller,
+    required this.strings,
+    required this.initialIp,
+  });
+
+  @override
+  State<_SpeedTestDialog> createState() => _SpeedTestDialogState();
+}
+
+class _SpeedTestDialogState extends State<_SpeedTestDialog> {
+  late final TextEditingController _ipController;
+  bool _isTesting = false;
+  double? _resultMbSec;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _ipController = TextEditingController(text: widget.initialIp);
+  }
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _startTest() async {
+    if (_isTesting) return;
+    final ip = _ipController.text.trim();
+    if (ip.isEmpty) return;
+    setState(() {
+      _isTesting = true;
+      _errorMessage = null;
+    });
+    try {
+      final target = DeviceInfo(
+        id: 'speed_test_target',
+        name: 'Peer',
+        deviceType: DeviceType.unknown,
+        ipAddresses: [ip],
+        port: AppConstants.defaultTransferPort,
+        os: 'unknown',
+      );
+      final speed = await widget.controller.runLinkSpeedTest(target);
+      if (!mounted) return;
+      setState(() {
+        _isTesting = false;
+        _resultMbSec = speed;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isTesting = false;
+        _errorMessage = e.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = widget.strings;
+    return PopScope(
+      canPop: !_isTesting,
+      child: AlertDialog(
+        title: Text(
+          strings.networkBenchmark,
+          style: const TextStyle(fontSize: 17),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              strings.benchmarkSubtitle,
+              style: const TextStyle(fontSize: 13, color: AppTheme.mutedLight),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _ipController,
+              textDirection: TextDirection.ltr,
+              enabled: !_isTesting,
+              decoration: const InputDecoration(hintText: '192.168.1.20'),
+            ),
+            if (_isTesting) ...[
+              const SizedBox(height: 18),
+              const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                ),
+              ),
+            ],
+            if (_resultMbSec != null) ...[
+              const SizedBox(height: 18),
+              UnitText(
+                '${_resultMbSec!.toStringAsFixed(1)} MB/s · '
+                '${(_resultMbSec! * 8).toStringAsFixed(0)} Mbps',
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.primaryColor,
+                ),
+              ),
+            ],
+            if (_errorMessage != null) ...[
+              const SizedBox(height: 14),
+              Text(
+                _errorMessage!,
+                style: const TextStyle(
+                  color: AppTheme.errorColor,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _isTesting ? null : () => Navigator.pop(context),
+            child: Text(strings.close),
+          ),
+          if (!_isTesting && _resultMbSec == null)
+            ElevatedButton(
+              onPressed: _startTest,
+              child: Text(strings.startBtn),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EditDeviceNameDialog extends StatefulWidget {
+  final TransferController controller;
+  final AppStrings strings;
+  final String initialName;
+
+  const _EditDeviceNameDialog({
+    required this.controller,
+    required this.strings,
+    required this.initialName,
+  });
+
+  @override
+  State<_EditDeviceNameDialog> createState() => _EditDeviceNameDialogState();
+}
+
+class _EditDeviceNameDialogState extends State<_EditDeviceNameDialog> {
+  late final TextEditingController _textController;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _textController = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final newName = _textController.text.trim();
+    if (newName.isEmpty) return;
+    setState(() => _saving = true);
+    try {
+      await widget.controller.updateDeviceName(newName);
+      if (!mounted) return;
+      Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = widget.strings;
+    return AlertDialog(
+      title: Text(
+        strings.deviceNameTitle,
+        style: const TextStyle(fontSize: 17),
+      ),
+      content: TextField(
+        controller: _textController,
+        autofocus: true,
+        enabled: !_saving,
+        decoration: const InputDecoration(hintText: 'Omda'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: Text(strings.cancel),
+        ),
+        ElevatedButton(
+          onPressed: _saving ? null : _save,
+          child: Text(strings.save),
+        ),
+      ],
+    );
+  }
+}
+
+class _HotspotConnectDialog extends StatefulWidget {
+  final TransferController controller;
+  final AppStrings strings;
+  final String initialIp;
+  final String? myIp;
+  final NavigatorState parentNav;
+
+  const _HotspotConnectDialog({
+    required this.controller,
+    required this.strings,
+    required this.initialIp,
+    required this.myIp,
+    required this.parentNav,
+  });
+
+  @override
+  State<_HotspotConnectDialog> createState() => _HotspotConnectDialogState();
+}
+
+class _HotspotConnectDialogState extends State<_HotspotConnectDialog> {
+  late final TextEditingController _ipController;
+
+  @override
+  void initState() {
+    super.initState();
+    _ipController = TextEditingController(text: widget.initialIp);
+  }
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = widget.strings;
+    final myIp = widget.myIp;
+    return AlertDialog(
+      title: Text(strings.directConnect, style: const TextStyle(fontSize: 17)),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -953,7 +1179,7 @@ Future<void> showHotspotConnectSheet(
             const SizedBox(height: 12),
           ],
           TextField(
-            controller: ipController,
+            controller: _ipController,
             autofocus: true,
             textDirection: TextDirection.ltr,
             keyboardType: TextInputType.number,
@@ -968,19 +1194,19 @@ Future<void> showHotspotConnectSheet(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx),
+          onPressed: () => Navigator.pop(context),
           child: Text(strings.cancel),
         ),
         ElevatedButton(
           onPressed: () {
-            final ip = ipController.text.trim();
+            final ip = _ipController.text.trim();
             if (ip.isEmpty) return;
-            Navigator.pop(ctx);
-            Navigator.push(
-              context,
+            Navigator.pop(context);
+            if (!widget.parentNav.mounted) return;
+            widget.parentNav.push(
               MaterialPageRoute(
                 builder: (_) => SendPickerScreen(
-                  controller: controller,
+                  controller: widget.controller,
                   preSelectedPeer: DeviceInfo(
                     id: 'manual_$ip',
                     name: ip,
@@ -996,8 +1222,8 @@ Future<void> showHotspotConnectSheet(
           child: Text(strings.connectBtn),
         ),
       ],
-    ),
-  );
+    );
+  }
 }
 
 /// Auto-accept toggle plus the paired devices, with a way to forget each one.
@@ -1013,50 +1239,58 @@ void showTrustedDevicesDialog(
       builder: (ctx, setLocal) => AlertDialog(
         title: Text(strings.trustedDevices,
             style: const TextStyle(fontSize: 17)),
-        content: SizedBox(
-          width: 340,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: settings.autoAcceptTrusted,
-                onChanged: (v) {
-                  settings.setAutoAcceptTrusted(v);
-                  setLocal(() {});
-                },
-                title: Text(
-                  strings.alwaysAcceptFromDevice,
-                  style: const TextStyle(fontSize: 14),
-                ),
-              ),
-              if (settings.trustedDeviceIds.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    strings.noTrustedDevices,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: AppTheme.mutedLight,
-                    ),
-                  ),
-                )
-              else
-                for (final id in settings.trustedDeviceIds)
-                  ListTile(
-                    dense: true,
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 340,
+            maxHeight: (MediaQuery.sizeOf(ctx).height * 0.55).clamp(160.0, 420.0),
+          ),
+          child: SingleChildScrollView(
+            child: SizedBox(
+              width: 340,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: Text(id, style: const TextStyle(fontSize: 13)),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.close_rounded, size: 18),
-                      onPressed: () {
-                        settings.removeTrustedDevice(id);
-                        setLocal(() {});
-                      },
+                    value: settings.autoAcceptTrusted,
+                    onChanged: (v) {
+                      settings.setAutoAcceptTrusted(v);
+                      setLocal(() {});
+                    },
+                    title: Text(
+                      strings.alwaysAcceptFromDevice,
+                      style: const TextStyle(fontSize: 14),
                     ),
                   ),
-            ],
+                  if (settings.trustedDeviceIds.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        strings.noTrustedDevices,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.mutedLight,
+                        ),
+                      ),
+                    )
+                  else
+                    for (final id in settings.trustedDeviceIds)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(id, style: const TextStyle(fontSize: 13)),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          onPressed: () {
+                            settings.removeTrustedDevice(id);
+                            setLocal(() {});
+                          },
+                        ),
+                      ),
+                ],
+              ),
+            ),
           ),
         ),
         actions: [

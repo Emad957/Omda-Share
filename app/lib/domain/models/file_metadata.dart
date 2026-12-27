@@ -32,14 +32,18 @@ class FileMetadata {
   }
 
   factory FileMetadata.fromJson(Map<String, dynamic> json) {
+    final rawSize = (json['size'] as num?)?.toInt() ?? 0;
     return FileMetadata(
-      id: json['id'] as String? ?? '',
-      name: json['name'] as String? ?? 'file',
-      size: json['size'] as int? ?? 0,
-      relativePath: json['relativePath'] as String? ?? '',
-      mimeType: json['mimeType'] as String? ?? 'application/octet-stream',
-      sha256: json['sha256'] as String? ?? '',
-      isFolder: json['isFolder'] as bool? ?? false,
+      id: json['id'] is String ? json['id'] as String : '',
+      name: json['name'] is String ? json['name'] as String : 'file',
+      size: rawSize < 0 ? 0 : rawSize,
+      relativePath:
+          json['relativePath'] is String ? json['relativePath'] as String : '',
+      mimeType: json['mimeType'] is String
+          ? json['mimeType'] as String
+          : 'application/octet-stream',
+      sha256: json['sha256'] is String ? json['sha256'] as String : '',
+      isFolder: json['isFolder'] is bool ? json['isFolder'] as bool : false,
     );
   }
 
@@ -52,16 +56,20 @@ class FileMetadata {
     String? sha256,
     bool? isFolder,
     String? localAbsolutePath,
+    bool clearLocalAbsolutePath = false,
   }) {
+    final nextSize = size ?? this.size;
     return FileMetadata(
       id: id ?? this.id,
       name: name ?? this.name,
-      size: size ?? this.size,
+      size: nextSize < 0 ? 0 : nextSize,
       relativePath: relativePath ?? this.relativePath,
       mimeType: mimeType ?? this.mimeType,
       sha256: sha256 ?? this.sha256,
       isFolder: isFolder ?? this.isFolder,
-      localAbsolutePath: localAbsolutePath ?? this.localAbsolutePath,
+      localAbsolutePath: clearLocalAbsolutePath
+          ? null
+          : (localAbsolutePath ?? this.localAbsolutePath),
     );
   }
 

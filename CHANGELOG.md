@@ -5,6 +5,20 @@ All notable changes to **OmdaShare (Windows Desktop)** will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Added
+- **Live Web Share streaming & Zip64**: real-time transfer progress card in Web Share, live-streamed PKZIP STORE with Zip64 support (handles >4 GB downloads with sanitized/deduplicated archive paths), 256 KB chunked reads, 4 MB upload flush backpressure, RFC 5987 UTF-8 Arabic filename downloads, RFC `Range`/suffix/`416` support, and full offline Web UI (removed external Google Fonts requests).
+- **Standard Wi-Fi QR parsing**: `QrScannerScreen` now parses standard `WIFI:T:WPA;S:...;P:...;;` QR codes alongside OmdaShare JSON payloads and decodes QR images inside a background isolate (`Isolate.run`).
+- **Windows Single-Instance Guard**: named Win32 mutex (`Local\OmdaShare_SingleInstance_Mutex`) focuses the existing window on duplicate launch while still letting Explorer right-click CLI args forward over loopback IPC.
+- **Regression test suites**: added `standby_control_test.dart`, `web_share_test.dart`, and `wifi_qr_test.dart` (49/49 passing).
+
+### Fixed
+- **Transfer reliability & standby sockets**: prevented replacement standby peer sockets from closing an active promoted control channel (fixes PC ↔ Phone mid-transfer disconnects); isolated clipboard beam from active transfer state; fixed cancel-while-paused deadlock; ensured `sendToDevice` queue preserves `(target, files)` pairs with cancellable dispatch timers; cleaned up sparse `.part` files on abort; enforced single-stream resume with oversized `.part` cleanup and SHA-256 verification.
+- **Security & protocol hardening**: eliminated ChaCha20-Poly1305 nonce reuse across multi-file parallel sessions via monotonic chunk sequencing; capped packet frame decoding at 16 MB with bounds checks and 255-byte `fileId` checks; hardened destination path normalization and traversal guards; fixed Web Share XSS (`escHtml`), `/auth` 1 KB cap with IP backoff, atomic upload path reservation, incomplete-upload deletion, and masked `/s/****` tokens in logs.
+- **Windows services & native runner**: fixed nested PowerShell quoting in `WindowsFirewallService` (UTF-16LE Base64 `-EncodedCommand`), PowerShell injection/IPC caps/ACKs in `SystemShareService`, UTF-8 hex SSID & cleanup/restore in `WindowsHotspotService`, `explorer.exe /select,<path>` single-arg highlighting in `FileOpenerService`, `WM_FONTCHANGE` null guard in `flutter_window.cpp`, `freopen_s`/`stderr` handling in `utils.cpp`, and `CoInitializeEx`/`CoUninitialize` cleanup in `main.cpp`.
+- **Network & UI polish**: fixed `NetworkInterfaceHelper` link-rate vs signal regex and `802.11ax` 5 GHz detection; made `HistoryService` resilient to corrupt items; prevented `AppLogger` from wiping logs on detach; fixed single-owner `InboundApprovalDialog`, `TransferScreen`/`SettingsScreen` lifecycle and RTL/overflow issues, `RadarDiscoveryScreen` overflow & empty-selection guards, and silenced debug logging in release builds.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -5,9 +6,11 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../controllers/transfer_controller.dart';
 import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
+import '../../core/crypto_utils.dart';
 import '../../core/utils.dart';
 import '../../domain/models/file_metadata.dart';
 import '../../services/file_opener_service.dart';
+import '../../services/history_service.dart';
 import '../../transports/web/web_transfer_server.dart';
 import '../widgets/app_layout.dart';
 import '../widgets/app_ui.dart';
@@ -44,6 +47,11 @@ class _WebShareScreenState extends State<WebShareScreen> {
   bool _pinEnabled = false;
   String _accessPin = '';
   bool _requireUploadApproval = false;
+  StreamSubscription<WebTransferProgress>? _progressSub;
+  WebTransferProgress? _liveProgress;
+  bool _disposed = false;
+  bool _isStarting = false;
+  Future<void> _approvalQueue = Future<void>.value();
 
   String _generatePin() {
     final r = Random.secure();
@@ -79,7 +87,7 @@ class _WebShareScreenState extends State<WebShareScreen> {
 
   Future<void> _initWebServer() async {
     final saveDir = await widget.controller.storageService.getSaveDirectory();
-    if (!mounted) return;
+    if (_disposed || !mounted) return;
     setState(() {
       _saveDirectory = saveDir;
     });
@@ -88,34 +96,97 @@ class _WebShareScreenState extends State<WebShareScreen> {
       saveDirectory: saveDir,
       deviceName: myDeviceName,
       accessPin: _pinEnabled ? _accessPin : null,
-      onUploadApprovalRequired: (fileName, bytes, clientIp) async {
-        if (!_requireUploadApproval) return true;
-        if (!mounted) return false;
-        final strings = AppStrings.of(context);
-        final sizeStr = bytes > 0 ? FormatUtils.formatBytes(bytes) : '';
-        final result = await showDialog<bool>(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => AlertDialog(
-            title: Text(strings.browserUploadRequest),
-            content: Text(
-              strings.browserUploadQuestion(clientIp, fileName, sizeStr),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: Text(strings.reject),
+      onUploadApprovalRequired: (fileName, bytes, clientIp) {
+        if (!_requireUploadApproval) return Future.value(true);
+        if (_disposed || !mounted) return Future.value(false);
+        final completer = Completer<bool>();
+        _approvalQueue = _approvalQueue.catchError((_) {}).then((_) async {
+          if (!_requireUploadApproval) {
+            completer.complete(true);
+            return;
+          }
+          if (_disposed || !mounted) {
+            completer.complete(false);
+            return;
+          }
+          bool handled = false;
+          final strings = AppStrings.of(context);
+          final sizeStr = bytes > 0 ? FormatUtils.formatBytes(bytes) : '';
+          bool? result;
+          try {
+            result = await showDialog<bool>(
+              context: context,
+              barrierDismissible: false,
+              builder: (ctx) => PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (didPop || handled) return;
+                  handled = true;
+                  Navigator.pop(ctx, false);
+                },
+                child: AlertDialog(
+                  title: Text(strings.browserUploadRequest),
+                  content: Text(
+                    strings.browserUploadQuestion(clientIp, fileName, sizeStr),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        if (handled) return;
+                        handled = true;
+                        Navigator.pop(ctx, false);
+                      },
+                      child: Text(strings.reject),
+                    ),
+                    ElevatedButton(
+                      onPressed: () {
+                        if (handled) return;
+                        handled = true;
+                        Navigator.pop(ctx, true);
+                      },
+                      child: Text(strings.accept),
+                    ),
+                  ],
+                ),
               ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(strings.accept),
-              ),
-            ],
-          ),
-        );
-        return result ?? false;
+            );
+          } finally {
+            if (!completer.isCompleted) {
+              completer.complete(result ?? false);
+            }
+          }
+        });
+        return completer.future;
       },
       onUploadCompleted: (fileName, bytes, savedPath) {
+        final now = DateTime.now();
+        widget.controller.historyService.addEntry(
+          HistoryItem(
+            id: CryptoUtils.generateSessionToken(8),
+            sessionId: 'web_${now.millisecondsSinceEpoch}',
+            pairSessionId: '',
+            peerName: 'Web Share',
+            peerDeviceType: 'desktop',
+            isSender: false,
+            hasSentFiles: false,
+            hasReceivedFiles: true,
+            fileCount: 1,
+            totalBytes: bytes,
+            timestamp: now,
+            fileNames: [fileName],
+            filePaths: [savedPath],
+            files: [
+              HistoryFileEntry(
+                name: fileName,
+                path: savedPath,
+                size: bytes,
+                isSender: false,
+                timestamp: now,
+              ),
+            ],
+            status: 'completed',
+          ),
+        );
         if (!mounted) return;
         setState(() {
           _receivedUploads.insert(
@@ -124,7 +195,7 @@ class _WebShareScreenState extends State<WebShareScreen> {
               name: fileName,
               bytes: bytes,
               savedPath: savedPath,
-              receivedAt: DateTime.now(),
+              receivedAt: now,
             ),
           );
         });
@@ -142,24 +213,49 @@ class _WebShareScreenState extends State<WebShareScreen> {
       },
     );
 
+    _progressSub?.cancel();
+    _progressSub = _webServer!.progressStream.listen((p) {
+      if (!mounted) return;
+      setState(() {
+        _liveProgress = p.active ? p : null;
+      });
+    });
+
     if (widget.controller.selectedFiles.isNotEmpty) {
       await _startSharing();
     }
   }
 
+  Future<void> _cleanupServerResources() async {
+    try {
+      await _webServer?.stop();
+    } catch (_) {}
+  }
+
   Future<void> _startSharing() async {
-    if (_webServer == null) return;
+    final server = _webServer;
+    if (server == null || _isStarting || _disposed || server.isRunning) return;
+    _isStarting = true;
 
     try {
       final files = widget.controller.selectedFiles;
       _lastSyncedFilesSig = _filesSignature(files);
-      await _webServer!.start(files);
-      final urls = await _webServer!.getShareUrls();
+      await server.start(files);
+      if (_disposed || !mounted) {
+        await _cleanupServerResources();
+        return;
+      }
+      final urls = await server.getShareUrls();
+      if (_disposed || !mounted) {
+        await _cleanupServerResources();
+        return;
+      }
       setState(() {
         _shareUrls = urls;
       });
     } catch (e) {
-      if (mounted) {
+      await _cleanupServerResources();
+      if (!_disposed && mounted) {
         final strings = AppStrings.of(context);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -167,11 +263,14 @@ class _WebShareScreenState extends State<WebShareScreen> {
           ),
         );
       }
+    } finally {
+      _isStarting = false;
     }
   }
 
   Future<void> _stopSharing() async {
-    await _webServer?.stop();
+    await _cleanupServerResources();
+    if (_disposed || !mounted) return;
     setState(() {
       _shareUrls = [];
     });
@@ -179,6 +278,8 @@ class _WebShareScreenState extends State<WebShareScreen> {
 
   @override
   void dispose() {
+    _disposed = true;
+    _progressSub?.cancel();
     widget.controller.removeListener(_syncSharedFilesWithServer);
     _webServer?.stop();
     super.dispose();
@@ -350,7 +451,96 @@ class _WebShareScreenState extends State<WebShareScreen> {
                           ),
                         ),
                       ),
+                      if (_shareUrls.length > 1) ...[
+                        const SizedBox(height: 8),
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: _shareUrls.skip(1).map((altUrl) {
+                            return ActionChip(
+                              avatar: const Icon(Icons.link_rounded, size: 14),
+                              label: UnitText(
+                                altUrl,
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: altUrl));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text(strings.urlCopied)),
+                                );
+                              },
+                            );
+                          }).toList(),
+                        ),
+                      ],
                       const SizedBox(height: 12),
+                      if (_liveProgress != null) ...[
+                        AppCard(
+                          borderColor: AppTheme.primaryColor.withValues(alpha: 0.35),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    _liveProgress!.isUpload
+                                        ? Icons.download_rounded
+                                        : Icons.upload_rounded,
+                                    size: 18,
+                                    color: AppTheme.primaryColor,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      _liveProgress!.isUpload
+                                          ? strings.webReceivingLabel
+                                          : strings.webSendingLabel,
+                                      style: theme.textTheme.titleSmall?.copyWith(
+                                        color: AppTheme.primaryColor,
+                                      ),
+                                    ),
+                                  ),
+                                  UnitText(
+                                    _liveProgress!.totalBytes > 0
+                                        ? '${(_liveProgress!.progress * 100).round()}%'
+                                        : FormatUtils.formatBytes(_liveProgress!.transferredBytes),
+                                    style: theme.textTheme.titleSmall,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _liveProgress!.fileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                              const SizedBox(height: 10),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: _liveProgress!.totalBytes > 0
+                                      ? _liveProgress!.progress
+                                      : null,
+                                  minHeight: 6,
+                                  backgroundColor: AppTheme.progressTrackOf(context),
+                                  valueColor: const AlwaysStoppedAnimation(
+                                    AppTheme.primaryColor,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              UnitText(
+                                '${FormatUtils.formatSpeed(_liveProgress!.speedBytesPerSec)}'
+                                '${_liveProgress!.totalBytes > 0 ? ' · ${FormatUtils.formatBytes(_liveProgress!.transferredBytes)} / ${FormatUtils.formatBytes(_liveProgress!.totalBytes)}' : ''}',
+                                style: theme.textTheme.labelSmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
@@ -379,6 +569,37 @@ class _WebShareScreenState extends State<WebShareScreen> {
                           ],
                         ),
                       ),
+                      if (widget.controller.is24GhzWarning) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppTheme.warningColor.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.speed_rounded,
+                                size: 17,
+                                color: AppTheme.warningColor,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  strings.slow24GhzTip,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 22),
                     ] else ...[
                       SizedBox(

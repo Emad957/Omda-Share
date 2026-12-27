@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import '../core/logger.dart';
 
 class WindowsFirewallService {
@@ -6,29 +8,42 @@ class WindowsFirewallService {
   static const String discoveryRuleName = 'OmdaShare Discovery UDP';
   static bool? _isConfiguredCached;
 
-  /// Checks if Windows Defender Firewall has inbound rules for OmdaShare (TCP + UDP)
+  static String _encodePowerShellUtf16LeBase64(String script) {
+    final bytes = Uint8List(script.length * 2);
+    final bd = ByteData.sublistView(bytes);
+    for (var i = 0; i < script.length; i++) {
+      bd.setUint16(i * 2, script.codeUnitAt(i), Endian.little);
+    }
+    return base64Encode(bytes);
+  }
+
+  /// Checks if Windows Defender Firewall has enabled inbound Allow rules for OmdaShare (TCP + UDP)
   static Future<bool> isFirewallConfigured() async {
     if (!Platform.isWindows) return true;
-    if (_isConfiguredCached != null) return _isConfiguredCached!;
+    if (_isConfiguredCached == true) return true;
 
     try {
-      final tcpRes = await Process.run(
-        'netsh',
-        ['advfirewall', 'firewall', 'show', 'rule', 'name=$ruleName'],
-      );
-      final udpRes = await Process.run(
-        'netsh',
-        ['advfirewall', 'firewall', 'show', 'rule', 'name=$discoveryRuleName'],
-      );
+      const checkScript = '''
+\$tcp = Get-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue | Where-Object { \$_.Enabled -eq 'True' -and \$_.Action -eq 'Allow' -and \$_.Direction -eq 'Inbound' }
+\$udp = Get-NetFirewallRule -DisplayName '$discoveryRuleName' -ErrorAction SilentlyContinue | Where-Object { \$_.Enabled -eq 'True' -and \$_.Action -eq 'Allow' -and \$_.Direction -eq 'Inbound' }
+if (\$tcp -and \$udp) { exit 0 } else { exit 1 }
+''';
+      final encoded = _encodePowerShellUtf16LeBase64(checkScript);
+      final res = await Process.run(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      ).timeout(const Duration(seconds: 10));
 
-      final configured = tcpRes.exitCode == 0 &&
-          tcpRes.stdout.toString().contains('OmdaShare') &&
-          udpRes.exitCode == 0 &&
-          udpRes.stdout.toString().contains('OmdaShare');
-      _isConfiguredCached = configured;
+      final configured = res.exitCode == 0;
+      if (configured) {
+        _isConfiguredCached = true;
+      } else {
+        _isConfiguredCached = null;
+      }
       return configured;
     } catch (e) {
       AppLogger.warning('Could not query Windows Firewall status: $e');
+      _isConfiguredCached = null;
       return false;
     }
   }
@@ -38,19 +53,37 @@ class WindowsFirewallService {
     if (!Platform.isWindows) return true;
 
     try {
-      // Execute both netsh commands inside a single elevated PowerShell prompt
-      // so the user only sees one UAC confirmation dialog.
-      const netshCommands =
-          'netsh advfirewall firewall add rule name="OmdaShare Transfer TCP" dir=in action=allow protocol=TCP localport=53318,53319 profile=any; '
-          'netsh advfirewall firewall add rule name="OmdaShare Discovery UDP" dir=in action=allow protocol=UDP localport=53317 profile=any';
-      final res = await Process.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        'Start-Process powershell -ArgumentList \'-NoProfile -Command "$netshCommands"\' -Verb RunAs -Wait -WindowStyle Hidden',
-      ]);
+      // Execute deletion + creation inside a single elevated PowerShell prompt
+      // using UTF-16LE Base64 -EncodedCommand so nested quoting never breaks
+      // and the user only sees one UAC confirmation dialog.
+      const innerScript = '''
+netsh advfirewall firewall delete rule name="$ruleName" | Out-Null
+netsh advfirewall firewall delete rule name="$discoveryRuleName" | Out-Null
+netsh advfirewall firewall add rule name="$ruleName" dir=in action=allow protocol=TCP localport=53318,53319 profile=any
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+netsh advfirewall firewall add rule name="$discoveryRuleName" dir=in action=allow protocol=UDP localport=53317 profile=any
+if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+exit 0
+''';
+      final encodedInner = _encodePowerShellUtf16LeBase64(innerScript);
+      final outerScript = '''
+try {
+  \$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','$encodedInner' -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+  if (\$null -eq \$p) { exit 1 }
+  exit \$p.ExitCode
+} catch {
+  exit 1
+}
+''';
+      final encodedOuter = _encodePowerShellUtf16LeBase64(outerScript);
+      final res = await Process.run(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedOuter],
+      ).timeout(const Duration(seconds: 60));
       _isConfiguredCached = null;
       return res.exitCode == 0;
     } catch (e, st) {
+      _isConfiguredCached = null;
       AppLogger.error('Failed to elevate firewall configuration', e, st);
       return false;
     }

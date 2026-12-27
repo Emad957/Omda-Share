@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
@@ -29,12 +29,14 @@ class PreparationsScreen extends StatefulWidget {
   });
 
   /// Check which prerequisites are currently unsatisfied.
+  /// Desktop platforms (Windows, Linux, macOS) satisfy all prerequisites.
   static Future<List<PrerequisiteType>> checkMissingPrerequisites({
     required bool isSender,
   }) async {
-    if (!Platform.isAndroid) return [];
     return [];
   }
+
+  static bool _isProceeding = false;
 
   /// Smart Auto-Skip:
   /// Evaluates prerequisites. If all are met, navigates directly to [onReadyBuilder].
@@ -44,31 +46,37 @@ class PreparationsScreen extends StatefulWidget {
     required bool isSender,
     required Widget Function() onReadyBuilder,
   }) async {
-    final missing = await checkMissingPrerequisites(isSender: isSender);
-    if (!context.mounted) return;
+    if (_isProceeding) return;
+    _isProceeding = true;
+    try {
+      final missing = await checkMissingPrerequisites(isSender: isSender);
+      if (!context.mounted) return;
 
-    if (missing.isEmpty) {
-      // Auto-Skip: All satisfied!
-      Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => onReadyBuilder()),
-      );
-    } else {
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PreparationsScreen(
-            isSender: isSender,
-            initialMissing: missing,
-            onComplete: () {
-              Navigator.pushReplacement(
-                context,
-                MaterialPageRoute(builder: (_) => onReadyBuilder()),
-              );
-            },
+      if (missing.isEmpty) {
+        // Auto-Skip: All satisfied!
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => onReadyBuilder()),
+        );
+      } else {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PreparationsScreen(
+              isSender: isSender,
+              initialMissing: missing,
+              onComplete: () {
+                Navigator.pushReplacement(
+                  context,
+                  MaterialPageRoute(builder: (_) => onReadyBuilder()),
+                );
+              },
+            ),
           ),
-        ),
-      );
+        );
+      }
+    } finally {
+      _isProceeding = false;
     }
   }
 
@@ -80,7 +88,10 @@ class _PreparationsScreenState extends State<PreparationsScreen>
     with WidgetsBindingObserver {
   late List<PrerequisiteType> _missingItems;
   bool _isChecking = false;
+  bool _needsRecheck = false;
   bool _autoCompleted = false;
+  bool _completedCalled = false;
+  Timer? _autoCompleteTimer;
 
   @override
   void initState() {
@@ -93,6 +104,7 @@ class _PreparationsScreenState extends State<PreparationsScreen>
 
   @override
   void dispose() {
+    _autoCompleteTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -104,42 +116,51 @@ class _PreparationsScreenState extends State<PreparationsScreen>
     }
   }
 
+  void _invokeComplete() {
+    if (_completedCalled || !mounted) return;
+    _completedCalled = true;
+    _autoCompleteTimer?.cancel();
+    widget.onComplete();
+  }
+
   Future<void> _refreshPrerequisites() async {
-    if (_isChecking || _autoCompleted) return;
-    _isChecking = true;
-
-    final updated = await PreparationsScreen.checkMissingPrerequisites(
-      isSender: widget.isSender,
-    );
-
-    if (!mounted) {
-      _isChecking = false;
+    if (_autoCompleted || _completedCalled) return;
+    if (_isChecking) {
+      _needsRecheck = true;
       return;
     }
+    _isChecking = true;
 
-    setState(() {
-      _missingItems = updated;
-      _isChecking = false;
-    });
+    try {
+      final updated = await PreparationsScreen.checkMissingPrerequisites(
+        isSender: widget.isSender,
+      );
 
-    if (updated.isEmpty && !_autoCompleted) {
-      _autoCompleted = true;
-      Future.delayed(const Duration(milliseconds: 350), () {
-        if (mounted) widget.onComplete();
+      if (!mounted) return;
+
+      setState(() {
+        _missingItems = updated;
       });
+
+      if (updated.isEmpty && !_autoCompleted && !_completedCalled) {
+        _autoCompleted = true;
+        _autoCompleteTimer?.cancel();
+        _autoCompleteTimer = Timer(
+          const Duration(milliseconds: 350),
+          _invokeComplete,
+        );
+      }
+    } finally {
+      _isChecking = false;
+      if (_needsRecheck && mounted && !_autoCompleted && !_completedCalled) {
+        _needsRecheck = false;
+        unawaited(_refreshPrerequisites());
+      }
     }
   }
 
   Future<void> _handleAction(PrerequisiteType type) async {
-    switch (type) {
-      case PrerequisiteType.wifi:
-      case PrerequisiteType.locationService:
-      case PrerequisiteType.nearbyPermission:
-      case PrerequisiteType.cameraPermission:
-      case PrerequisiteType.storagePermission:
-        await _refreshPrerequisites();
-        break;
-    }
+    await _refreshPrerequisites();
   }
 
   @override
@@ -259,7 +280,7 @@ class _PreparationsScreenState extends State<PreparationsScreen>
                 height: 50,
                 child: ElevatedButton(
                   onPressed: allReady
-                      ? widget.onComplete
+                      ? _invokeComplete
                       : () {
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(

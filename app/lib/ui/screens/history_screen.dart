@@ -276,196 +276,235 @@ class _HistoryScreenState extends State<HistoryScreen> {
     List<String>? deleteIds,
   }) async {
     final strings = AppStrings.of(context);
-    final existingPaths = item.files
-        .map((f) => f.path)
-        .where((p) => p.isNotEmpty && File(p).existsSync())
-        .toSet()
-        .toList();
+    final existsMap = <String, bool>{};
+    final existingPaths = <String>[];
+    for (final file in item.files) {
+      final path = file.path;
+      if (path.isEmpty) continue;
+      if (existsMap.containsKey(path)) continue;
+      final exists = await File(path).exists();
+      existsMap[path] = exists;
+      if (exists) existingPaths.add(path);
+    }
+    if (!context.mounted) return;
+
+    bool actionTaken = false;
+    String? feedbackMessage;
 
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       builder: (sheetCtx) {
-        final theme = Theme.of(sheetCtx);
-        final isDark = theme.brightness == Brightness.dark;
-        final maxHeight = MediaQuery.sizeOf(sheetCtx).height * 0.78;
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            final theme = Theme.of(sheetCtx);
+            final isDark = theme.brightness == Brightness.dark;
+            final maxHeight = MediaQuery.sizeOf(sheetCtx).height * 0.78;
 
-        return SafeArea(
-          top: false,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Header: Peer device + timestamp + actions
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 4, 16, 12),
-                  child: Row(
-                    children: [
-                      LeadingAvatar(
-                        size: 48,
-                        child: DeviceSvgIcon(
-                          deviceType: item.resolvedDeviceType,
-                          size: 22,
+            return SafeArea(
+              top: false,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxHeight),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Header: Peer device + timestamp + actions
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 4, 16, 12),
+                      child: Row(
+                        children: [
+                          LeadingAvatar(
+                            size: 48,
+                            child: DeviceSvgIcon(
+                              deviceType: item.resolvedDeviceType,
+                              size: 22,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.peerName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '\u2066${_formatDateTime(strings, item.timestamp)}\u2069 · ${strings.filesCountLabel(item.fileCount)} · \u2066${FormatUtils.formatBytes(item.totalBytes)}\u2069',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: isDark
+                                        ? AppTheme.darkMuted
+                                        : AppTheme.mutedLight,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: strings.deleteEntry,
+                            icon: Icon(
+                              Icons.delete_outline_rounded,
+                              color: AppTheme.errorOf(sheetCtx),
+                            ),
+                            onPressed: () async {
+                              if (actionTaken) return;
+                              actionTaken = true;
+                              Navigator.pop(sheetCtx);
+                              for (final id in (deleteIds ?? [item.id])) {
+                                await widget.controller.historyService
+                                    .deleteEntry(id);
+                              }
+                              await _loadHistory();
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    if (feedbackMessage != null)
+                      Container(
+                        margin: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.errorContainerOf(sheetCtx),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          feedbackMessage!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.errorOf(sheetCtx),
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item.peerName,
+
+                    if (existingPaths.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.replay_rounded, size: 18),
+                          label: Text(strings.sendAgain),
+                          onPressed: () async {
+                            if (actionTaken) return;
+                            actionTaken = true;
+                            Navigator.pop(sheetCtx);
+                            widget.controller.clearSelectedFiles();
+                            await widget.controller
+                                .addPathsFromSystem(existingPaths);
+                            if (!context.mounted ||
+                                widget.controller.selectedFiles.isEmpty) {
+                              return;
+                            }
+                            if (!RadarDiscoveryScreen.isOpen) {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => RadarDiscoveryScreen(
+                                    controller: widget.controller,
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      child: AppSectionTitle(strings.transferredFilesTitle),
+                    ),
+
+                    const Divider(height: 1),
+
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 20),
+                        itemCount: item.files.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, index) {
+                          final file = item.files[index];
+                          final exists = existsMap[file.path] == true;
+                          final fileDirText = file.isSender
+                              ? strings.sentDirectionLabel
+                              : strings.receivedDirectionLabel;
+                          final sizePart = file.size > 0
+                              ? ' · \u2066${FormatUtils.formatBytes(file.size)}\u2069'
+                              : '';
+
+                          return ListTile(
+                            leading: _HistoryFilePreview(
+                              fileName: file.name,
+                              filePath: file.path,
+                              exists: exists,
+                              isDark: isDark,
+                            ),
+                            title: Text(
+                              middleEllipsis(file.name, maxLength: 32),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 14,
                               ),
                             ),
-                            const SizedBox(height: 2),
-                            UnitText(
-                              '${_formatDateTime(strings, item.timestamp)} · ${strings.filesCountLabel(item.fileCount)} · ${FormatUtils.formatBytes(item.totalBytes)}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                            subtitle: Text(
+                              '$fileDirText$sizePart · \u2066${_formatTimeOnly(strings, file.timestamp)}\u2069',
                               style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 12,
                                 color: isDark
                                     ? AppTheme.darkMuted
                                     : AppTheme.mutedLight,
                               ),
                             ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: strings.deleteEntry,
-                        icon: Icon(
-                          Icons.delete_outline_rounded,
-                          color: AppTheme.errorOf(sheetCtx),
-                        ),
-                        onPressed: () async {
-                          Navigator.pop(sheetCtx);
-                          for (final id in (deleteIds ?? [item.id])) {
-                            await widget.controller.historyService
-                                .deleteEntry(id);
-                          }
-                          await _loadHistory();
+                            trailing: !exists
+                                ? null
+                                : IconButton(
+                                    tooltip: strings.openFolder,
+                                    icon: const Icon(
+                                      Icons.folder_open_rounded,
+                                      size: 20,
+                                    ),
+                                    onPressed: () =>
+                                        FileOpenerService.openContainingFolder(
+                                      file.path,
+                                    ),
+                                  ),
+                            onTap: !exists
+                                ? () {
+                                    setSheetState(() {
+                                      feedbackMessage = strings.fileNotFound;
+                                    });
+                                  }
+                                : () => FileOpenerService.openFileWithFeedback(
+                                      context,
+                                      file.path,
+                                      strings: strings,
+                                    ),
+                          );
                         },
                       ),
-                    ],
-                  ),
-                ),
-
-                if (existingPaths.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.replay_rounded, size: 18),
-                      label: Text(strings.sendAgain),
-                      onPressed: () async {
-                        Navigator.pop(sheetCtx);
-                        widget.controller.clearSelectedFiles();
-                        await widget.controller
-                            .addPathsFromSystem(existingPaths);
-                        if (!context.mounted ||
-                            widget.controller.selectedFiles.isEmpty) {
-                          return;
-                        }
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => RadarDiscoveryScreen(
-                              controller: widget.controller,
-                            ),
-                          ),
-                        );
-                      },
                     ),
-                  ),
-
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: AppSectionTitle(strings.transferredFilesTitle),
+                  ],
                 ),
-
-                const Divider(height: 1),
-
-                Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 20),
-                    itemCount: item.files.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (_, index) {
-                      final file = item.files[index];
-                      final exists =
-                          file.path.isNotEmpty && File(file.path).existsSync();
-                      final fileDirText = file.isSender
-                          ? strings.sentDirectionLabel
-                          : strings.receivedDirectionLabel;
-                      final sizePart = file.size > 0
-                          ? ' · ${FormatUtils.formatBytes(file.size)}'
-                          : '';
-
-                      return ListTile(
-                        leading: _HistoryFilePreview(
-                          fileName: file.name,
-                          filePath: file.path,
-                          exists: exists,
-                          isDark: isDark,
-                        ),
-                        title: Text(
-                          middleEllipsis(file.name, maxLength: 32),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 14,
-                          ),
-                        ),
-                        subtitle: UnitText(
-                          '$fileDirText$sizePart · ${_formatTimeOnly(strings, file.timestamp)}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: isDark
-                                ? AppTheme.darkMuted
-                                : AppTheme.mutedLight,
-                          ),
-                        ),
-                        trailing: !exists
-                            ? null
-                            : IconButton(
-                                tooltip: strings.openFolder,
-                                icon: const Icon(
-                                  Icons.folder_open_rounded,
-                                  size: 20,
-                                ),
-                                onPressed: () =>
-                                    FileOpenerService.openContainingFolder(
-                                  file.path,
-                                ),
-                              ),
-                        onTap: !exists
-                            ? () {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text(strings.fileNotFound)),
-                                );
-                              }
-                            : () => FileOpenerService.openFileWithFeedback(
-                                  context,
-                                  file.path,
-                                  strings: strings,
-                                ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );

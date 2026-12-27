@@ -91,10 +91,8 @@ class TransferSession {
         fileStatuses = fileStatuses ?? {},
         fileLocalPaths = fileLocalPaths ?? {} {
     for (final f in manifest.files) {
-      if (fileStatuses == null) {
-        this.fileStatuses[f.id] = FileTransferStatus.pending;
-        this.fileBytesTransferred[f.id] = 0;
-      }
+      this.fileStatuses.putIfAbsent(f.id, () => FileTransferStatus.pending);
+      this.fileBytesTransferred.putIfAbsent(f.id, () => 0);
       if (f.localAbsolutePath != null && f.localAbsolutePath!.isNotEmpty) {
         this.fileLocalPaths[f.id] = f.localAbsolutePath!;
       }
@@ -112,11 +110,12 @@ class TransferSession {
   }
 
   double fileProgress(String fileId) {
-    final file = manifest.files.firstWhere(
-      (f) => f.id == fileId,
-      orElse: () => throw Exception('File not found'),
-    );
-    if (file.size <= 0) return 1.0;
+    final idx = manifest.files.indexWhere((f) => f.id == fileId);
+    if (idx == -1) return 0.0;
+    final file = manifest.files[idx];
+    if (file.size <= 0) {
+      return fileStatuses[fileId] == FileTransferStatus.completed ? 1.0 : 0.0;
+    }
     final transferred = fileBytesTransferred[fileId] ?? 0;
     return (transferred / file.size).clamp(0.0, 1.0);
   }
@@ -152,10 +151,15 @@ class TransferSession {
   }
 
   void updateSpeedAndEta(double speedBytesPerSec) {
-    currentSpeedBytesPerSec = speedBytesPerSec;
+    currentSpeedBytesPerSec =
+        speedBytesPerSec.isFinite && speedBytesPerSec > 0
+            ? speedBytesPerSec
+            : 0.0;
     final remainingBytes = totalBytes - transferredBytes;
-    if (currentSpeedBytesPerSec > 0 && remainingBytes > 0) {
-      etaSeconds = (remainingBytes / currentSpeedBytesPerSec).ceil();
+    if (currentSpeedBytesPerSec >= 1e-6 && remainingBytes > 0) {
+      final rawEta = remainingBytes / currentSpeedBytesPerSec;
+      etaSeconds =
+          rawEta.isFinite && rawEta <= 86400 * 365 ? rawEta.ceil() : 0;
     } else {
       etaSeconds = 0;
     }

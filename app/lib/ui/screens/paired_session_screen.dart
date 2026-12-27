@@ -92,6 +92,7 @@ class PairRoomCoordinator {
 
       if (!context.mounted) return;
       final strings = AppStrings.of(context);
+      final rootNav = Navigator.of(context, rootNavigator: true);
       bool dialogOpen = true;
 
       showModalBottomSheet<void>(
@@ -106,7 +107,7 @@ class PairRoomCoordinator {
           return PopScope(
             canPop: false,
             onPopInvokedWithResult: (didPop, _) {
-              if (didPop) return;
+              if (didPop || userCancelled) return;
               userCancelled = true;
               cancelRequest?.call();
               if (dialogOpen) {
@@ -151,6 +152,7 @@ class PairRoomCoordinator {
                     const SizedBox(height: 20),
                     OutlinedButton(
                       onPressed: () {
+                        if (userCancelled) return;
                         userCancelled = true;
                         cancelRequest?.call();
                         if (dialogOpen) {
@@ -170,12 +172,31 @@ class PairRoomCoordinator {
         dialogOpen = false;
       });
 
-      final pairedPeer = await waitingFuture;
-      if (dialogOpen && context.mounted) {
-        dialogOpen = false;
-        Navigator.of(context, rootNavigator: true).pop();
+      DeviceInfo? pairedPeer;
+      Object? handshakeError;
+      try {
+        pairedPeer = await waitingFuture;
+      } catch (e) {
+        handshakeError = e;
+      } finally {
+        if (dialogOpen && rootNav.mounted) {
+          dialogOpen = false;
+          if (rootNav.canPop()) rootNav.pop();
+        }
       }
       if (!context.mounted) return;
+
+      if (handshakeError != null) {
+        if (isDirect5Ghz) {
+          await controller.disconnectAndCleanup();
+        }
+        if (!userCancelled && context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(strings.couldNotConnectPeer)),
+          );
+        }
+        return;
+      }
 
       if (pairedPeer != null && !userCancelled) {
         if (!PairedSessionScreen.isOpen) {
@@ -278,12 +299,16 @@ class _PairedSessionScreenState extends State<PairedSessionScreen> {
       return;
     }
 
-    if (widget.controller.activeSession != null && !_navigatedToTransfer) {
+    if (widget.controller.activeSession != null &&
+        !_navigatedToTransfer &&
+        !TransferScreen.isOpen) {
       _navigatedToTransfer = true;
+      final pushedSessionId = widget.controller.activeSession!.sessionId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted ||
             !widget.controller.isInPairedSession ||
-            widget.controller.activeSession == null) {
+            widget.controller.activeSession == null ||
+            TransferScreen.isOpen) {
           _navigatedToTransfer = false;
           return;
         }
@@ -295,7 +320,9 @@ class _PairedSessionScreenState extends State<PairedSessionScreen> {
             )
             .whenComplete(() {
           _navigatedToTransfer = false;
-          widget.controller.clearActiveSession();
+          if (widget.controller.activeSession?.sessionId == pushedSessionId) {
+            widget.controller.clearActiveSession();
+          }
         });
       });
     }
@@ -426,14 +453,33 @@ class _PairedSessionScreenState extends State<PairedSessionScreen> {
                                   color: AppTheme.primaryContainerOf(context),
                                   borderRadius: BorderRadius.circular(20),
                                 ),
-                                child: UnitText(
-                                  bandLabel,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppTheme.onPrimaryContainerOf(context),
-                                  ),
-                                ),
+                                child: (bandLabel == '5 GHz' ||
+                                        bandLabel == '2.4 GHz' ||
+                                        bandLabel == 'Wi-Fi')
+                                    ? UnitText(
+                                        bandLabel,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppTheme.onPrimaryContainerOf(
+                                            context,
+                                          ),
+                                        ),
+                                      )
+                                    : Text(
+                                        bandLabel,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppTheme.onPrimaryContainerOf(
+                                            context,
+                                          ),
+                                        ),
+                                      ),
                               ),
                             ],
                           ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../controllers/transfer_controller.dart';
+import '../../domain/models/file_metadata.dart';
 import '../../services/system_share_service.dart';
 import '../dialogs/clipboard_beam_sheet.dart';
 import '../widgets/app_ui.dart';
@@ -46,6 +47,8 @@ class _MainShellState extends State<MainShell> {
 
   Future<void> _handleSharedPayload(SharedPayload payload) async {
     if (payload.files.isNotEmpty || payload.rawPaths.isNotEmpty) {
+      final previousFiles =
+          List<FileMetadata>.from(widget.controller.selectedFiles);
       widget.controller.clearSelectedFiles();
       if (payload.files.isNotEmpty) {
         widget.controller.addFiles(payload.files);
@@ -53,17 +56,25 @@ class _MainShellState extends State<MainShell> {
       if (payload.rawPaths.isNotEmpty) {
         await widget.controller.addPathsFromSystem(payload.rawPaths);
       }
-      if (!mounted || widget.controller.selectedFiles.isEmpty) return;
+      if (widget.controller.selectedFiles.isEmpty) {
+        if (previousFiles.isNotEmpty) {
+          widget.controller.addFiles(previousFiles);
+        }
+        return;
+      }
+      if (!mounted) return;
       if (widget.controller.isInPairedSession &&
           widget.controller.pairedPeer != null) {
         await widget.controller.sendToDevice(widget.controller.pairedPeer!);
         return;
       }
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => RadarDiscoveryScreen(controller: widget.controller),
-        ),
-      );
+      if (!RadarDiscoveryScreen.isOpen) {
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => RadarDiscoveryScreen(controller: widget.controller),
+          ),
+        );
+      }
       return;
     }
 

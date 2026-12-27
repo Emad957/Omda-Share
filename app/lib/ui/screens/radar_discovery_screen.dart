@@ -17,6 +17,9 @@ import 'transfer_screen.dart';
 /// the animated radar rings. On mobile, includes a single bottom "Scan QR Code"
 /// action; on desktop, renders only the spacious radar.
 class RadarDiscoveryScreen extends StatefulWidget {
+  static int _openInstances = 0;
+  static bool get isOpen => _openInstances > 0;
+
   final TransferController controller;
   final bool isReceivingMode;
 
@@ -37,6 +40,7 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
   @override
   void initState() {
     super.initState();
+    RadarDiscoveryScreen._openInstances++;
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 2),
@@ -45,11 +49,21 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
 
   @override
   void dispose() {
+    if (RadarDiscoveryScreen._openInstances > 0) {
+      RadarDiscoveryScreen._openInstances--;
+    }
     _pulseController.dispose();
     super.dispose();
   }
 
   Future<void> _onPeerTapped(BuildContext context, DeviceInfo peer) async {
+    if (widget.controller.selectedFiles.isEmpty) {
+      final strings = AppStrings.of(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(strings.noFilesSelected)),
+      );
+      return;
+    }
     await Smart5GhzUpgradeDialog.proceedOrUpgrade(
       context: context,
       controller: widget.controller,
@@ -111,13 +125,34 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
                         color: AppTheme.primaryColor.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(14),
                       ),
-                      child: UnitText(
-                        '${strings.filesCountLabel(filesCount)} · ${FormatUtils.formatBytes(totalBytes)}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.primaryColor,
-                        ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            strings.filesCountLabel(filesCount),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primaryColor,
+                            ),
+                          ),
+                          const Text(
+                            ' · ',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primaryColor,
+                            ),
+                          ),
+                          UnitText(
+                            FormatUtils.formatBytes(totalBytes),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primaryColor,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -139,13 +174,19 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
                             constraints.maxHeight,
                           );
                           final radarDiameter = math.max(
-                            260.0,
+                            160.0,
                             math.min(isMobile ? 340.0 : 440.0, shortest - 24),
                           );
 
-                          return Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
+                          return SingleChildScrollView(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight: math.max(0.0, constraints.maxHeight - 24),
+                              ),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
                               SizedBox(
                                 width: radarDiameter,
                                 height: radarDiameter,
@@ -226,6 +267,8 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
                                 ),
                               ),
                             ],
+                          ),
+                            ),
                           );
                         },
                       ),
@@ -273,16 +316,17 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
     required double radarDiameter,
     required bool isDark,
   }) {
-    const double nodeWidth = 92;
+    final double nodeWidth = total > 6 ? 80 : 92;
     const double nodeHeight = 82;
     final center = radarDiameter / 2;
 
     // Distribute up to 6 peers on the outer ring and any additional peers on an
-    // inner ring with an angular offset so nodes never collide.
+    // inner ring with an angular offset and generous radial separation.
     final bool useInnerRing = total > 6 && index >= 6;
     final int ringCount = useInnerRing ? (total - 6) : math.min(total, 6);
     final int ringIndex = useInnerRing ? (index - 6) : index;
-    final double radius = radarDiameter * (useInnerRing ? 0.27 : 0.40);
+    final double radius = radarDiameter *
+        (useInnerRing ? 0.24 : (total > 6 ? 0.44 : 0.40));
     final double baseAngle = -math.pi / 2 + (useInnerRing ? math.pi / ringCount : 0.0);
     final double angle = baseAngle + (2 * math.pi * ringIndex / ringCount);
 

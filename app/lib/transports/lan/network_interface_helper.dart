@@ -2,6 +2,12 @@ import 'dart:io';
 import '../../core/logger.dart';
 
 class NetworkInterfaceHelper {
+  static bool _isCgnatAddress(InternetAddress addr) {
+    if (addr.type != InternetAddressType.IPv4) return false;
+    final b = addr.rawAddress;
+    return b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+  }
+
   /// Retrieves all valid IPv4 addresses for the current device
   static Future<List<String>> getLocalIPv4Addresses() async {
     final ips = <String>[];
@@ -42,13 +48,13 @@ class NetworkInterfaceHelper {
 
         for (final addr in interface.addresses) {
           final a = addr.address;
-          // Filter loopback, link-local, and proxy fake-IP pools (198.18.0.0/15, 100.64.0.0/10)
+          // Filter loopback, link-local, proxy fake-IP (198.18.0.0/15), and CGNAT (100.64.0.0/10)
           if (!addr.isLoopback &&
               !addr.isLinkLocal &&
               !a.startsWith('169.254.') &&
               !a.startsWith('198.18.') &&
               !a.startsWith('198.19.') &&
-              !a.startsWith('100.64.')) {
+              !_isCgnatAddress(addr)) {
             ips.add(a);
           }
         }
@@ -156,8 +162,8 @@ class NetworkInterfaceHelper {
       if (Platform.isWindows) {
         final result = await Process.run(
           'powershell',
-          ['-NoProfile', '-Command', '(Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Select-Object -First 1).NextHop'],
-        );
+          ['-NoProfile', '-NonInteractive', '-Command', '(Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Select-Object -First 1).NextHop'],
+        ).timeout(const Duration(seconds: 5));
         final output = result.stdout.toString().trim();
         if (output.isNotEmpty && output != '0.0.0.0' && output.split('.').length == 4) {
           resolved = output;
@@ -198,17 +204,49 @@ class NetworkInterfaceHelper {
     try {
       if (Platform.isWindows) {
         // First check for WLAN interface
-        final wlanResult = await Process.run('netsh', ['wlan', 'show', 'interfaces']);
+        final wlanResult = await Process.run(
+          'netsh',
+          ['wlan', 'show', 'interfaces'],
+        ).timeout(const Duration(seconds: 5));
         final wlanOut = wlanResult.stdout.toString();
-        if (wlanOut.contains('Radio type') || wlanOut.contains('Band') || wlanOut.contains('Receive rate')) {
+        if (wlanOut.contains('Radio type') ||
+            wlanOut.contains('Band') ||
+            wlanOut.contains('Receive rate') ||
+            RegExp(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}').hasMatch(wlanOut)) {
           result['interfaceType'] = 'Wi-Fi';
-          final is5G = wlanOut.contains('5 GHz') || wlanOut.contains('802.11ac') || wlanOut.contains('802.11ax');
+          final bandMatch = RegExp(
+            r'Band\s*:\s*(5|6)\s*GHz',
+            caseSensitive: false,
+          ).firstMatch(wlanOut);
+          final channelMatch = RegExp(
+            r'(?:Channel|قناة|Canal|Kanal)\s*:\s*(\d+)',
+            caseSensitive: false,
+          ).firstMatch(wlanOut);
+          final channel =
+              channelMatch != null ? int.tryParse(channelMatch.group(1)!) : null;
+          final is5G = bandMatch != null ||
+              (channel != null && channel >= 36) ||
+              (channel == null &&
+                  (wlanOut.contains('802.11ac') ||
+                      RegExp(r'\b802\.11a\b').hasMatch(wlanOut)));
           result['band'] = is5G ? '5 GHz' : '2.4 GHz';
           result['is5Ghz'] = is5G;
 
-          final rateMatch = RegExp(r'(?:Receive rate|Transmit rate|Signal)\s*:\s*([0-9.]+)', caseSensitive: false).firstMatch(wlanOut);
+          final rateMatch = RegExp(
+            r'(?:Receive|Transmit) rate\s*\(Mbps\)\s*:\s*([0-9.]+)',
+            caseSensitive: false,
+          ).firstMatch(wlanOut);
           if (rateMatch != null) {
-            result['linkSpeedMbps'] = double.tryParse(rateMatch.group(1) ?? '')?.toInt() ?? -1;
+            result['linkSpeedMbps'] =
+                double.tryParse(rateMatch.group(1) ?? '')?.round() ?? -1;
+          }
+          final signalMatch = RegExp(
+            r'Signal\s*:\s*([0-9.]+)\s*%',
+            caseSensitive: false,
+          ).firstMatch(wlanOut);
+          if (signalMatch != null) {
+            result['signalPercent'] =
+                double.tryParse(signalMatch.group(1) ?? '')?.round() ?? -1;
           }
           result['summary'] = 'Wi-Fi: ${result['band']} (${result['linkSpeedMbps']} Mbps)';
           return result;
@@ -217,9 +255,10 @@ class NetworkInterfaceHelper {
         // If no WLAN, query active Ethernet/physical adapter
         final psResult = await Process.run('powershell', [
           '-NoProfile',
+          '-NonInteractive',
           '-Command',
           "Get-NetAdapter | Where-Object { \$_.Status -eq 'Up' -and \$_.InterfaceDescription -notmatch 'Virtual|Tunnel|TAP|VPN|Karing|WSL' } | Select-Object -First 1 -ExpandProperty LinkSpeed"
-        ]);
+        ]).timeout(const Duration(seconds: 5));
         final psOut = psResult.stdout.toString().trim();
         if (psOut.isNotEmpty) {
           result['interfaceType'] = 'Ethernet';

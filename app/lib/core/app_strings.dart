@@ -318,6 +318,9 @@ class AppStrings {
   String get confirmBrowserUploads => tr('confirmBrowserUploads');
   String get browserUploadRequest => tr('browserUploadRequest');
   String get proxyNotice => tr('proxyNotice');
+  String get slow24GhzTip => tr('slow24GhzTip');
+  String get webSendingLabel => tr('webSendingLabel');
+  String get webReceivingLabel => tr('webReceivingLabel');
 
   // ── Dialogs / Clipboard / 5GHz / Onboarding ──────────────────────────────
   String get connectDevicesTitle => tr('connectDevicesTitle');
@@ -716,17 +719,17 @@ class AppStrings {
   String probingPortsFor(String ip) {
     switch (langCode) {
       case 'ar':
-        return 'جارٍ فحص المنفذين 53318 و 53319...';
+        return 'جارٍ فحص المنفذين 53318 و 53319 على $ip...';
       case 'fr':
-        return 'Test des ports 53318 & 53319...';
+        return 'Test des ports 53318 & 53319 sur $ip...';
       case 'es':
-        return 'Probando puertos 53318 y 53319...';
+        return 'Probando puertos 53318 y 53319 en $ip...';
       case 'de':
-        return 'Prüfe Ports 53318 & 53319...';
+        return 'Prüfe Ports 53318 & 53319 auf $ip...';
       case 'ur':
-        return 'پورٹس 53318 اور 53319 چیک ہو رہے ہیں...';
+        return '$ip پر پورٹس 53318 اور 53319 چیک ہو رہے ہیں...';
       default:
-        return 'Probing ports 53318 & 53319...';
+        return 'Probing ports 53318 & 53319 on $ip...';
     }
   }
 
@@ -1391,5 +1394,56 @@ class AppStrings {
           'یہ ڈیوائس 5GHz کو سپورٹ نہیں کرتی — وصول کنندہ کو 2.4GHz پر تبدیل کر کے دوبارہ اسکین کریں۔',
         _ =>
           'This device does not support 5GHz — switch the receiver to 2.4GHz and scan again.',
+      };
+
+  String get openWifiPanelBtn => switch (langCode) {
+        'ar' => 'فتح لوحة الواي فاي',
+        'fr' => 'Ouvrir le panneau Wi-Fi',
+        'es' => 'Abrir panel Wi-Fi',
+        'de' => 'WLAN-Panel öffnen',
+        'ur' => 'وائی فائی پینل کھولیں',
+        _ => 'Open Wi-Fi panel',
+      };
+
+  String get manualWifiSheetHint => switch (langCode) {
+        'ar' =>
+          'تم نسخ كلمة المرور — اضغط فتح الواي فاي واختر الشبكة، وسيبدأ النقل تلقائياً فور الاتصال.',
+        'fr' =>
+          'Mot de passe copié — ouvrez le Wi-Fi et choisissez le réseau pour démarrer automatiquement.',
+        'es' =>
+          'Contraseña copiada — abre el Wi-Fi y elige la red; la transferencia empezará automáticamente.',
+        'de' =>
+          'Passwort kopiert — öffne das WLAN und wähle das Netzwerk; die Übertragung startet automatisch.',
+        'ur' =>
+          'پاس ورڈ کاپی ہوگیا — وائی فائی پینل کھول کر نیٹ ورک منتخب کریں، رابطے پر منتقلی خودکار شروع ہوگی۔',
+        _ =>
+          'Password copied — open Wi-Fi and select this network. Transfer starts automatically once connected.',
+      };
+
+  String get connectedAutoStarting => switch (langCode) {
+        'ar' => 'تم الاتصال! جاري بدء النقل...',
+        'fr' => 'Connecté ! Démarrage du transfert...',
+        'es' => '¡Conectado! Iniciando transferencia...',
+        'de' => 'Verbunden! Übertragung startet...',
+        'ur' => 'رابطہ ہوگیا! منتقلی شروع ہو رہی ہے...',
+        _ => 'Connected! Starting transfer...',
+      };
+
+  String get copiedLabel => switch (langCode) {
+        'ar' => 'تم النسخ',
+        'fr' => 'Copié',
+        'es' => 'Copiado',
+        'de' => 'Kopiert',
+        'ur' => 'کاپی ہوگیا',
+        _ => 'Copied',
+      };
+
+  String get sendViaCurrentWifiBtn => switch (langCode) {
+        'ar' => 'إرسال عبر الواي فاي الحالي',
+        'fr' => 'Envoyer via le Wi-Fi actuel',
+        'es' => 'Enviar por el Wi-Fi actual',
+        'de' => 'Über aktuelles WLAN senden',
+        'ur' => 'موجودہ وائی فائی سے بھیجیں',
+        _ => 'Send via current Wi-Fi',
       };
 }

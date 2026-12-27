@@ -11,6 +11,45 @@ class FallbackTransportManager {
   ConnectionType _activeType = ConnectionType.lan;
   ConnectionType get activeType => _activeType;
 
+  Future<TransportConnection> _connectWithTimeout(
+    TransferTransport transport, {
+    required DeviceInfo targetDevice,
+    int? customPort,
+    required Duration timeout,
+  }) {
+    final completer = Completer<TransportConnection>();
+    bool timedOut = false;
+
+    final timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        timedOut = true;
+        completer.completeError(
+          TimeoutException('Connection attempt timed out after ${timeout.inSeconds}s'),
+        );
+      }
+    });
+
+    transport.connect(targetDevice: targetDevice, customPort: customPort).then(
+      (conn) {
+        timer.cancel();
+        if (timedOut || completer.isCompleted) {
+          // Close late-succeeding sockets so timed-out attempts never leak FDs.
+          unawaited(conn.close().catchError((_) {}));
+          return;
+        }
+        completer.complete(conn);
+      },
+      onError: (Object err, StackTrace st) {
+        timer.cancel();
+        if (!completer.isCompleted) {
+          completer.completeError(err, st);
+        }
+      },
+    );
+
+    return completer.future;
+  }
+
   /// Connects to [targetDevice] over direct high-speed LAN transport.
   Future<ConnectionResult> connectFastest({
     required DeviceInfo targetDevice,
@@ -18,9 +57,12 @@ class FallbackTransportManager {
   }) async {
     try {
       AppLogger.info('Attempting fast LAN connection to ${targetDevice.name}');
-      final conn = await lanTransport
-          .connect(targetDevice: targetDevice, customPort: customPort)
-          .timeout(const Duration(seconds: 4));
+      final conn = await _connectWithTimeout(
+        lanTransport,
+        targetDevice: targetDevice,
+        customPort: customPort,
+        timeout: const Duration(seconds: 4),
+      );
 
       _activeType = ConnectionType.lan;
       return ConnectionResult(

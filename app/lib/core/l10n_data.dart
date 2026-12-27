@@ -2551,4 +2551,28 @@ const Map<String, Map<String, String>> kOmdaShareL10n = {
     'de': 'Vom verbundenen Browser hochgeladene Dateien erscheinen hier.',
     'ur': 'منسلک براؤزر سے اپ لوڈ کی گئی فائلیں یہاں ظاہر ہوں گی۔',
   },
+  'slow24GhzTip': {
+    'en': '2.4 GHz router limits speed. For large files, use QR / 5 GHz Wi-Fi Direct.',
+    'ar': 'راوتر 2.4 GHz يحد السرعة — للملفات الكبيرة استخدم QR / 5 GHz Wi-Fi Direct.',
+    'fr': 'Le routeur 2,4 GHz limite la vitesse. Pour les gros fichiers, utilisez QR / 5 GHz.',
+    'es': 'El router 2.4 GHz limita la velocidad. Para archivos grandes, usa QR / 5 GHz.',
+    'de': '2,4-GHz-Router begrenzt das Tempo. Für große Dateien QR / 5 GHz nutzen.',
+    'ur': '2.4 GHz راؤٹر رفتار محدود کرتا ہے — بڑی فائلوں کے لیے QR / 5 GHz استعمال کریں۔',
+  },
+  'webSendingLabel': {
+    'en': 'Sending to browser',
+    'ar': 'جاري الإرسال للمتصفح',
+    'fr': 'Envoi vers le navigateur',
+    'es': 'Enviando al navegador',
+    'de': 'Sende an Browser',
+    'ur': 'براؤزر کو بھیجا جا رہا ہے',
+  },
+  'webReceivingLabel': {
+    'en': 'Receiving from browser',
+    'ar': 'جاري الاستقبال من المتصفح',
+    'fr': 'Réception depuis le navigateur',
+    'es': 'Recibiendo del navegador',
+    'de': 'Empfange vom Browser',
+    'ur': 'براؤزر سے موصول ہو رہا ہے',
+  },
 };

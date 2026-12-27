@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -28,10 +29,10 @@ class SystemShareService {
   static const MethodChannel _channel = MethodChannel('com.omdashare.app/p2p');
 
   static void Function(SharedPayload payload)? _onShareListener;
+  static final List<SharedPayload> _pendingPayloads = [];
   static bool _handlerRegistered = false;
 
-  static void listenForIncomingShares(void Function(SharedPayload payload) onShare) {
-    _onShareListener = onShare;
+  static void _ensureAndroidHandlerRegistered() {
     if (_handlerRegistered || kIsWeb || !Platform.isAndroid) return;
     _handlerRegistered = true;
 
@@ -39,16 +40,39 @@ class SystemShareService {
       if (call.method == 'onSharedPayload') {
         final payload = _parseAndroidPayload(call.arguments);
         if (payload != null && !payload.isEmpty) {
-          _onShareListener?.call(payload);
+          _dispatchOrBufferPayload(payload);
         }
       }
     });
+  }
+
+  static void _dispatchOrBufferPayload(SharedPayload payload) {
+    if (payload.isEmpty) return;
+    final listener = _onShareListener;
+    if (listener != null) {
+      listener(payload);
+    } else {
+      _pendingPayloads.add(payload);
+    }
+  }
+
+  static void listenForIncomingShares(void Function(SharedPayload payload) onShare) {
+    _onShareListener = onShare;
+    _ensureAndroidHandlerRegistered();
+    if (_pendingPayloads.isNotEmpty) {
+      final buffered = List<SharedPayload>.from(_pendingPayloads);
+      _pendingPayloads.clear();
+      for (final payload in buffered) {
+        onShare(payload);
+      }
+    }
   }
 
   static Future<SharedPayload?> consumeInitialPayload(List<String> cliArgs) async {
     if (kIsWeb) return null;
 
     if (Platform.isAndroid) {
+      _ensureAndroidHandlerRegistered();
       try {
         final raw = await _channel.invokeMethod<dynamic>('getInitialSharedPayload');
         return _parseAndroidPayload(raw);
@@ -59,14 +83,7 @@ class SystemShareService {
     }
 
     if (Platform.isWindows && cliArgs.isNotEmpty) {
-      final validPaths = <String>[];
-      for (final arg in cliArgs) {
-        final cleaned = arg.trim();
-        if (cleaned.isEmpty || cleaned.startsWith('-')) continue;
-        if (FileSystemEntity.typeSync(cleaned) != FileSystemEntityType.notFound) {
-          validPaths.add(cleaned);
-        }
-      }
+      final validPaths = _extractValidCliPaths(cliArgs);
       if (validPaths.isNotEmpty) {
         return SharedPayload(rawPaths: validPaths);
       }
@@ -108,6 +125,10 @@ class SystemShareService {
   // ── Windows Single-Instance Share IPC ────────────────────────────────────
 
   static const int _windowsIpcPort = 53320;
+  static const int _windowsIpcMaxBytes = 256 * 1024;
+  static const Duration _windowsIpcReadTimeout = Duration(seconds: 3);
+  static const String _windowsIpcProtocol = 'omdashare_ipc_v1';
+  static const String _windowsIpcAck = 'OMDASHARE_IPC_OK';
   static ServerSocket? _windowsIpcServer;
 
   static List<String> _extractValidCliPaths(List<String> cliArgs) {
@@ -115,33 +136,106 @@ class SystemShareService {
     for (final arg in cliArgs) {
       final cleaned = arg.trim();
       if (cleaned.isEmpty || cleaned.startsWith('-')) continue;
-      if (FileSystemEntity.typeSync(cleaned) != FileSystemEntityType.notFound) {
-        validPaths.add(cleaned);
+      try {
+        if (FileSystemEntity.typeSync(cleaned) != FileSystemEntityType.notFound) {
+          validPaths.add(p.absolute(cleaned));
+        }
+      } catch (e) {
+        AppLogger.warning('Skipping invalid CLI path "$cleaned": $e');
       }
     }
     return validPaths;
   }
 
+  static Future<String?> _readIpcLine(
+    Socket socket, {
+    required int maxBytes,
+    required Duration timeout,
+  }) async {
+    final buffer = <int>[];
+    final completer = Completer<String?>();
+    late final StreamSubscription<Uint8List> sub;
+    final timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        completer.complete(null);
+      }
+    });
+
+    sub = socket.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        for (final b in chunk) {
+          if (b == 10) {
+            completer.complete(utf8.decode(buffer, allowMalformed: true).trim());
+            return;
+          }
+          if (buffer.length >= maxBytes) {
+            completer.complete(null);
+            return;
+          }
+          buffer.add(b);
+        }
+      },
+      onError: (_) {
+        if (!completer.isCompleted) {
+          completer.complete(null);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(
+            buffer.isEmpty ? null : utf8.decode(buffer, allowMalformed: true).trim(),
+          );
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      await sub.cancel();
+    }
+  }
+
   /// If OmdaShare is already running on Windows and this process was launched
   /// via Explorer's right-click menu with file/folder args, forwards them to
-  /// the running instance and returns `true` so this duplicate process can exit.
+  /// the running instance and returns `true` only after receiving a valid ACK
+  /// so this duplicate process can exit safely.
   static Future<bool> tryForwardCliArgsToRunningInstance(List<String> cliArgs) async {
     if (kIsWeb || !Platform.isWindows || cliArgs.isEmpty) return false;
     final validPaths = _extractValidCliPaths(cliArgs);
     if (validPaths.isEmpty) return false;
 
+    Socket? socket;
     try {
-      final socket = await Socket.connect(
+      socket = await Socket.connect(
         InternetAddress.loopbackIPv4,
         _windowsIpcPort,
         timeout: const Duration(milliseconds: 450),
       );
-      socket.write(jsonEncode({'paths': validPaths}));
+      final payloadBytes = utf8.encode(
+        '${jsonEncode({'protocol': _windowsIpcProtocol, 'paths': validPaths})}\n',
+      );
+      if (payloadBytes.length > _windowsIpcMaxBytes) {
+        AppLogger.warning('CLI share payload exceeds IPC limit (${payloadBytes.length} bytes)');
+        return false;
+      }
+      socket.add(payloadBytes);
       await socket.flush();
-      await socket.close();
-      return true;
+      final ack = await _readIpcLine(
+        socket,
+        maxBytes: 128,
+        timeout: const Duration(milliseconds: 1200),
+      );
+      return ack == _windowsIpcAck;
     } catch (_) {
       return false;
+    } finally {
+      try {
+        await socket?.close();
+      } catch (_) {}
     }
   }
 
@@ -155,17 +249,26 @@ class SystemShareService {
       );
       _windowsIpcServer!.listen((socket) async {
         try {
-          final bytes = await socket.fold<List<int>>([], (acc, chunk) => acc..addAll(chunk));
-          final raw = utf8.decode(bytes).trim();
-          if (raw.isEmpty) return;
-          final map = jsonDecode(raw) as Map<String, dynamic>;
-          final paths = (map['paths'] as List<dynamic>?)
+          final raw = await _readIpcLine(
+            socket,
+            maxBytes: _windowsIpcMaxBytes,
+            timeout: _windowsIpcReadTimeout,
+          );
+          if (raw == null || raw.isEmpty) return;
+          final decoded = jsonDecode(raw);
+          if (decoded is! Map<String, dynamic> ||
+              decoded['protocol'] != _windowsIpcProtocol) {
+            return;
+          }
+          final paths = (decoded['paths'] as List<dynamic>?)
                   ?.map((e) => e.toString())
                   .where((e) => e.isNotEmpty)
                   .toList() ??
               [];
+          socket.add(utf8.encode('$_windowsIpcAck\n'));
+          await socket.flush();
           if (paths.isNotEmpty) {
-            _onShareListener?.call(SharedPayload(rawPaths: paths));
+            _dispatchOrBufferPayload(SharedPayload(rawPaths: paths));
           }
         } catch (e) {
           AppLogger.warning('Windows IPC read error: $e');
@@ -180,6 +283,17 @@ class SystemShareService {
     }
   }
 
+  /// Stops the loopback single-instance IPC server if running.
+  static Future<void> stopWindowsSingleInstanceServer() async {
+    final server = _windowsIpcServer;
+    _windowsIpcServer = null;
+    if (server != null) {
+      try {
+        await server.close();
+      } catch (_) {}
+    }
+  }
+
   // ── Windows Explorer Right-Click Context Menu ("Share with OmdaShare") ───
 
   static const String _ctxFileKey = r'HKCU\Software\Classes\*\shell\OmdaShare';
@@ -190,6 +304,16 @@ class SystemShareService {
     if (kIsWeb || !Platform.isWindows) return false;
     try {
       final res = Process.runSync('reg', ['query', _ctxFileKey]);
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> isWindowsContextMenuRegisteredAsync() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+    try {
+      final res = await Process.run('reg', ['query', _ctxFileKey]);
       return res.exitCode == 0;
     } catch (_) {
       return false;
@@ -224,7 +348,7 @@ class SystemShareService {
       for (final key in [_ctxFileKey, _ctxDirKey]) {
         await Process.run('reg', ['delete', key, '/f']);
       }
-      return !isWindowsContextMenuRegistered();
+      return !await isWindowsContextMenuRegisteredAsync();
     } catch (e) {
       AppLogger.warning('Failed to unregister Windows context menu: $e');
       return false;
@@ -241,7 +365,7 @@ class SystemShareService {
       if (!initialized) {
         await registerWindowsContextMenu();
         await prefs.setBool(_ctxInitPrefKey, true);
-      } else if (isWindowsContextMenuRegistered()) {
+      } else if (await isWindowsContextMenuRegisteredAsync()) {
         // Keep the executable path refreshed in case the Release folder moved.
         await registerWindowsContextMenu();
       }
@@ -318,14 +442,20 @@ class SystemShareService {
         return bytes?.toInt();
       }
       if (Platform.isWindows) {
-        final root = p.rootPrefix(p.normalize(targetPath));
+        final normalized = p.normalize(targetPath);
+        if (normalized.startsWith(r'\\')) {
+          // UNC network path; skip local drive letter PowerShell query.
+          return null;
+        }
+        final root = p.rootPrefix(normalized);
         final driveLetter = root.replaceAll(RegExp(r'[:\\/]'), '');
-        if (driveLetter.isEmpty) return null;
+        if (!RegExp(r'^[A-Za-z]$').hasMatch(driveLetter)) return null;
         final res = await Process.run('powershell', [
           '-NoProfile',
+          '-NonInteractive',
           '-Command',
           "(Get-PSDrive -Name '$driveLetter').Free",
-        ]);
+        ]).timeout(const Duration(seconds: 5));
         if (res.exitCode == 0) {
           return int.tryParse(res.stdout.toString().trim());
         }

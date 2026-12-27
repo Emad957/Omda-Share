@@ -11,7 +11,7 @@ class FormatUtils {
   }
 
   static String formatSpeed(double bytesPerSec) {
-    if (bytesPerSec <= 0) return '0.0 MB/s';
+    if (!bytesPerSec.isFinite || bytesPerSec <= 0) return '0.0 MB/s';
     final mbps = bytesPerSec / (1024 * 1024);
     if (mbps < 0.1) {
       final kbps = bytesPerSec / 1024;
@@ -36,9 +36,10 @@ class FormatUtils {
   }
 
   static String getFileExtension(String path) {
-    final dot = path.lastIndexOf('.');
-    if (dot == -1) return '';
-    return path.substring(dot + 1).toLowerCase();
+    final name = getFileName(path);
+    final dot = name.lastIndexOf('.');
+    if (dot <= 0 || dot == name.length - 1) return '';
+    return name.substring(dot + 1).toLowerCase();
   }
 
   static String getFileName(String path) {
@@ -50,8 +51,10 @@ class FormatUtils {
 
 /// Truncates [text] in the middle so the beginning, end, and extension stay visible.
 String middleEllipsis(String text, {int maxLength = 30}) {
-  if (text.length <= maxLength || maxLength < 8) return text;
+  if (maxLength < 8) return text;
+  final runes = text.runes.toList();
+  if (runes.length <= maxLength) return text;
   final headLen = (maxLength - 1) ~/ 2;
   final tailLen = maxLength - 1 - headLen;
-  return '${text.substring(0, headLen)}…${text.substring(text.length - tailLen)}';
+  return '${String.fromCharCodes(runes.sublist(0, headLen))}…${String.fromCharCodes(runes.sublist(runes.length - tailLen))}';
 }

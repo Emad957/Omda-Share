@@ -144,10 +144,10 @@ class HistoryItem {
     final rawFiles = json['files'] as List<dynamic>?;
     final parsedFiles = rawFiles != null
         ? rawFiles
-            .whereType<Map<String, dynamic>>()
+            .whereType<Map>()
             .map(
               (f) => HistoryFileEntry.fromJson(
-                f,
+                f is Map<String, dynamic> ? f : Map<String, dynamic>.from(f),
                 fallbackIsSender: isSender,
                 fallbackTime: timestamp,
               ),
@@ -168,6 +168,8 @@ class HistoryItem {
         (parsedFiles.any((f) => f.isSender) || isSender);
     final received = json['hasReceivedFiles'] as bool? ??
         (parsedFiles.any((f) => !f.isSender) || !isSender);
+    final parsedFileCount = (json['fileCount'] as num?)?.toInt() ?? names.length;
+    final parsedTotalBytes = (json['totalBytes'] as num?)?.toInt() ?? 0;
 
     return HistoryItem(
       id: json['id'] as String? ?? '',
@@ -182,8 +184,8 @@ class HistoryItem {
       isSender: isSender,
       hasSentFiles: sent,
       hasReceivedFiles: received,
-      fileCount: json['fileCount'] as int? ?? names.length,
-      totalBytes: json['totalBytes'] as int? ?? 0,
+      fileCount: parsedFileCount < 0 ? 0 : parsedFileCount,
+      totalBytes: parsedTotalBytes < 0 ? 0 : parsedTotalBytes,
       timestamp: timestamp,
       fileNames: names,
       filePaths: paths,
@@ -196,6 +198,7 @@ class HistoryItem {
 class HistoryService {
   static const String _prefKeyHistory = 'omda_transfer_history';
   Future<void> _writeQueue = Future<void>.value();
+  bool _corruptStorageLoaded = false;
 
   Future<T> _synchronized<T>(Future<T> Function() action) {
     final next = _writeQueue.then((_) => action());
@@ -203,25 +206,63 @@ class HistoryService {
     return next;
   }
 
-  Future<List<HistoryItem>> getHistory() async {
+  List<String> _alignedPaths(HistoryItem item) {
+    return List<String>.generate(
+      item.fileNames.length,
+      (i) => i < item.filePaths.length ? item.filePaths[i] : '',
+    );
+  }
+
+  Future<List<HistoryItem>> _loadHistoryInternal() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final jsonStr = prefs.getString(_prefKeyHistory);
-      if (jsonStr == null || jsonStr.isEmpty) return [];
+      if (jsonStr == null || jsonStr.isEmpty) {
+        _corruptStorageLoaded = false;
+        return [];
+      }
 
-      final list = jsonDecode(jsonStr) as List<dynamic>;
-      return list
-          .map((e) => HistoryItem.fromJson(e as Map<String, dynamic>))
-          .toList();
+      final decoded = jsonDecode(jsonStr);
+      if (decoded is! List) {
+        throw const FormatException('Transfer history JSON root is not a list');
+      }
+
+      _corruptStorageLoaded = false;
+      final items = <HistoryItem>[];
+      for (var i = 0; i < decoded.length; i++) {
+        final raw = decoded[i];
+        try {
+          if (raw is Map<String, dynamic>) {
+            items.add(HistoryItem.fromJson(raw));
+          } else if (raw is Map) {
+            items.add(HistoryItem.fromJson(Map<String, dynamic>.from(raw)));
+          } else {
+            AppLogger.warning('Skipping non-map history entry at index $i');
+          }
+        } catch (e, st) {
+          AppLogger.warning('Skipping corrupt history entry at index $i: $e');
+          AppLogger.debug('Corrupt history entry stack: $st');
+        }
+      }
+      return items;
     } catch (e, st) {
+      _corruptStorageLoaded = true;
       AppLogger.error('Failed to load transfer history', e, st);
       return [];
     }
   }
 
+  Future<List<HistoryItem>> getHistory() => _loadHistoryInternal();
+
   Future<void> addEntry(HistoryItem item) => _synchronized(() async {
         try {
-          final history = await getHistory();
+          final history = await _loadHistoryInternal();
+          if (_corruptStorageLoaded) {
+            AppLogger.warning(
+              'Refusing to overwrite history storage after corrupt JSON decode',
+            );
+            return;
+          }
 
           // Deduplicate by sessionId so late progress/terminal emissions or
           // concurrent calls can never record the same transfer more than once.
@@ -242,42 +283,89 @@ class HistoryService {
             );
             if (existingIdx != -1) {
               final existing = history.removeAt(existingIdx);
-              final combinedFiles = [...item.files, ...existing.files];
-              final combinedNames = [...item.fileNames, ...existing.fileNames];
-              final combinedPaths = [
-                ...item.filePaths,
-                ...existing.filePaths,
-              ];
+              final itemCompleted = item.status == 'completed';
+              final existingCompleted = existing.status == 'completed';
               final combinedSessionIds = {
                 ...existing.recordedSessionIds,
                 if (existing.sessionId.isNotEmpty) existing.sessionId,
                 ...item.recordedSessionIds,
                 if (item.sessionId.isNotEmpty) item.sessionId,
               }.toList();
-              final merged = HistoryItem(
-                id: existing.id,
-                sessionId: item.sessionId,
-                recordedSessionIds: combinedSessionIds,
-                pairSessionId: existing.pairSessionId,
-                peerName: item.peerName,
-                peerDeviceType: item.peerDeviceType != 'unknown'
-                    ? item.peerDeviceType
-                    : existing.peerDeviceType,
-                isSender: item.isSender,
-                hasSentFiles: existing.hasSentFiles || item.hasSentFiles,
-                hasReceivedFiles:
-                    existing.hasReceivedFiles || item.hasReceivedFiles,
-                fileCount: existing.fileCount + item.fileCount,
-                totalBytes: existing.totalBytes + item.totalBytes,
-                timestamp: item.timestamp,
-                fileNames: combinedNames,
-                filePaths: combinedPaths,
-                files: combinedFiles,
-                status:
-                    item.status == 'completed' || existing.status == 'completed'
-                        ? 'completed'
-                        : item.status,
-              );
+
+              final HistoryItem merged;
+              if (existingCompleted && !itemCompleted) {
+                // Do not let a failed/cancelled follow-up inflate completed totals or status.
+                merged = HistoryItem(
+                  id: existing.id,
+                  sessionId: existing.sessionId,
+                  recordedSessionIds: combinedSessionIds,
+                  pairSessionId: existing.pairSessionId,
+                  peerName: item.peerName,
+                  peerDeviceType: item.peerDeviceType != 'unknown'
+                      ? item.peerDeviceType
+                      : existing.peerDeviceType,
+                  isSender: existing.isSender,
+                  hasSentFiles: existing.hasSentFiles,
+                  hasReceivedFiles: existing.hasReceivedFiles,
+                  fileCount: existing.fileCount,
+                  totalBytes: existing.totalBytes,
+                  timestamp: existing.timestamp,
+                  fileNames: existing.fileNames,
+                  filePaths: _alignedPaths(existing),
+                  files: existing.files,
+                  status: 'completed',
+                );
+              } else if (!existingCompleted && itemCompleted) {
+                // Promote to completed using only the completed transfer's files and totals.
+                merged = HistoryItem(
+                  id: existing.id,
+                  sessionId: item.sessionId,
+                  recordedSessionIds: combinedSessionIds,
+                  pairSessionId: existing.pairSessionId,
+                  peerName: item.peerName,
+                  peerDeviceType: item.peerDeviceType != 'unknown'
+                      ? item.peerDeviceType
+                      : existing.peerDeviceType,
+                  isSender: item.isSender,
+                  hasSentFiles: item.hasSentFiles,
+                  hasReceivedFiles: item.hasReceivedFiles,
+                  fileCount: item.fileCount,
+                  totalBytes: item.totalBytes,
+                  timestamp: item.timestamp,
+                  fileNames: item.fileNames,
+                  filePaths: _alignedPaths(item),
+                  files: item.files,
+                  status: 'completed',
+                );
+              } else {
+                final combinedFiles = [...item.files, ...existing.files];
+                final combinedNames = [...item.fileNames, ...existing.fileNames];
+                final combinedPaths = [
+                  ..._alignedPaths(item),
+                  ..._alignedPaths(existing),
+                ];
+                merged = HistoryItem(
+                  id: existing.id,
+                  sessionId: item.sessionId,
+                  recordedSessionIds: combinedSessionIds,
+                  pairSessionId: existing.pairSessionId,
+                  peerName: item.peerName,
+                  peerDeviceType: item.peerDeviceType != 'unknown'
+                      ? item.peerDeviceType
+                      : existing.peerDeviceType,
+                  isSender: item.isSender,
+                  hasSentFiles: existing.hasSentFiles || item.hasSentFiles,
+                  hasReceivedFiles:
+                      existing.hasReceivedFiles || item.hasReceivedFiles,
+                  fileCount: existing.fileCount + item.fileCount,
+                  totalBytes: existing.totalBytes + item.totalBytes,
+                  timestamp: item.timestamp,
+                  fileNames: combinedNames,
+                  filePaths: combinedPaths,
+                  files: combinedFiles,
+                  status: itemCompleted ? 'completed' : item.status,
+                );
+              }
               history.insert(0, merged);
               final prefs = await SharedPreferences.getInstance();
               final jsonStr =
@@ -303,7 +391,13 @@ class HistoryService {
 
   Future<void> deleteEntry(String id) => _synchronized(() async {
         try {
-          final history = await getHistory();
+          final history = await _loadHistoryInternal();
+          if (_corruptStorageLoaded) {
+            AppLogger.warning(
+              'Refusing to overwrite history storage after corrupt JSON decode',
+            );
+            return;
+          }
           history.removeWhere((e) => e.id == id);
           final prefs = await SharedPreferences.getInstance();
           final jsonStr = jsonEncode(history.map((e) => e.toJson()).toList());
@@ -316,5 +410,6 @@ class HistoryService {
   Future<void> clearAll() => _synchronized(() async {
         final prefs = await SharedPreferences.getInstance();
         await prefs.remove(_prefKeyHistory);
+        _corruptStorageLoaded = false;
       });
 }

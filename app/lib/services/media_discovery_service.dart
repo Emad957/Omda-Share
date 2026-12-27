@@ -55,6 +55,7 @@ class DiscoveredMediaItem {
   }
 
   String get formattedSize {
+    if (size <= 0) return '0 B';
     if (size < 1024) return '$size B';
     if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(1)} KB';
     if (size < 1024 * 1024 * 1024) {
@@ -100,8 +101,12 @@ class DiscoveredAppItem {
 
   String get formattedSize {
     if (size <= 0) return '0 B';
+    if (size < 1024) return '$size B';
     if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(1)} KB';
-    return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (size < 1024 * 1024 * 1024) {
+      return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(size / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 }
 
@@ -118,36 +123,76 @@ class DiscoveredContactItem {
 
   String get primaryPhone => phones.isNotEmpty ? phones.first : '';
 
-  /// Writes a temporary `.vcf` vCard file on disk and returns its [FileMetadata].
-  FileMetadata toVcfFileMetadata() {
+  static String _escapeVcardValue(String value) {
+    return value
+        .replaceAll('\r', '')
+        .replaceAll('\n', '')
+        .replaceAll('\\', r'\\')
+        .replaceAll(';', r'\;')
+        .replaceAll(',', r'\,');
+  }
+
+  static String _sanitizeVcardPhone(String value) {
+    return value.replaceAll('\r', '').replaceAll('\n', '').trim();
+  }
+
+  ({String base, String safeId, List<int> bytes}) _buildVcfPayload() {
     final safeName = name
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+        .replaceAll(RegExp(r'[\r\n\\/:*?"<>|]'), '_')
+        .replaceAll(RegExp(r'[. ]+$'), '')
         .trim();
     final safeId = id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final base = safeName.isNotEmpty ? safeName : 'contact_$safeId';
+    final escapedName = _escapeVcardValue(name);
+    final buf = StringBuffer()
+      ..write('BEGIN:VCARD\r\n')
+      ..write('VERSION:3.0\r\n')
+      ..write('FN:$escapedName\r\n')
+      ..write('N:;$escapedName;;;\r\n');
+    for (final phone in phones) {
+      final cleanPhone = _sanitizeVcardPhone(phone);
+      if (cleanPhone.isEmpty) continue;
+      buf.write('TEL;TYPE=CELL:$cleanPhone\r\n');
+    }
+    buf.write('END:VCARD\r\n');
+    return (base: base, safeId: safeId, bytes: utf8.encode(buf.toString()));
+  }
+
+  /// Writes a temporary `.vcf` vCard file on disk and returns its [FileMetadata].
+  FileMetadata toVcfFileMetadata() {
+    final payload = _buildVcfPayload();
     final dir = Directory('${Directory.systemTemp.path}${Platform.pathSeparator}omdashare_vcards');
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
     }
     // Include safeId on disk so duplicate contact names keep distinct paths,
     // while keeping the transferred filename clean (`$base.vcf`).
-    final file = File('${dir.path}${Platform.pathSeparator}${base}_$safeId.vcf');
-    final buf = StringBuffer()
-      ..writeln('BEGIN:VCARD')
-      ..writeln('VERSION:3.0')
-      ..writeln('FN:$name')
-      ..writeln('N:;$name;;;');
-    for (final phone in phones) {
-      buf.writeln('TEL;TYPE=CELL:$phone');
-    }
-    buf.writeln('END:VCARD');
-    final bytes = utf8.encode(buf.toString());
-    file.writeAsBytesSync(bytes);
+    final file = File('${dir.path}${Platform.pathSeparator}${payload.base}_${payload.safeId}.vcf');
+    file.writeAsBytesSync(payload.bytes);
 
     return FileMetadata(
       id: 'contact_${id}_${file.path.hashCode}',
-      name: '$base.vcf',
-      size: bytes.length,
+      name: '${payload.base}.vcf',
+      size: payload.bytes.length,
+      mimeType: 'text/vcard',
+      localAbsolutePath: file.path,
+    );
+  }
+
+  /// Async variant of [toVcfFileMetadata] that avoids blocking the UI thread.
+  Future<FileMetadata> toVcfFileMetadataAsync() async {
+    final payload = _buildVcfPayload();
+    final dir = Directory('${Directory.systemTemp.path}${Platform.pathSeparator}omdashare_vcards');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final file = File('${dir.path}${Platform.pathSeparator}${payload.base}_${payload.safeId}.vcf');
+    await file.writeAsBytes(payload.bytes);
+
+    return FileMetadata(
+      id: 'contact_${id}_${file.path.hashCode}',
+      name: '${payload.base}.vcf',
+      size: payload.bytes.length,
       mimeType: 'text/vcard',
       localAbsolutePath: file.path,
     );
@@ -173,15 +218,27 @@ class DiscoveredFolderEntry {
 
   String get formattedSize {
     if (isDirectory) return '$itemCount عنصر';
+    if (size <= 0) return '0 B';
     if (size < 1024) return '$size B';
     if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(1)} KB';
-    return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (size < 1024 * 1024 * 1024) {
+      return '${(size / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(size / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 }
 
 class MediaDiscoveryService {
   static final Map<String, Uint8List> _appIconCache = {};
   static final Map<String, Uint8List> _videoThumbCache = {};
+
+  static Uint8List? _lruGet(Map<String, Uint8List> cache, String key) {
+    final value = cache.remove(key);
+    if (value != null) {
+      cache[key] = value;
+    }
+    return value;
+  }
 
   static Future<List<DiscoveredMediaItem>> fetchMediaItems(String type) async {
     return _fetchDesktopMediaItems(type);
@@ -192,11 +249,11 @@ class MediaDiscoveryService {
   }
 
   static Future<Uint8List?> fetchAppIcon(String packageName) async {
-    return _appIconCache[packageName];
+    return _lruGet(_appIconCache, packageName);
   }
 
   static Future<Uint8List?> fetchVideoThumbnail(String path) async {
-    return _videoThumbCache[path];
+    return _lruGet(_videoThumbCache, path);
   }
 
   static Future<List<DiscoveredContactItem>> fetchContacts() async {
@@ -284,6 +341,10 @@ class MediaDiscoveryService {
           try {
             count = dir.listSync(followLinks: false).length;
           } catch (_) {}
+          DateTime modified = DateTime.fromMillisecondsSinceEpoch(0);
+          try {
+            modified = dir.statSync().modified;
+          } catch (_) {}
           entries.add(
             DiscoveredFolderEntry(
               name: name,
@@ -291,7 +352,7 @@ class MediaDiscoveryService {
               isDirectory: true,
               size: 0,
               itemCount: count,
-              dateModified: dir.statSync().modified,
+              dateModified: modified,
             ),
           );
         }

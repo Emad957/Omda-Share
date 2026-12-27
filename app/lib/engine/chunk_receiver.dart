@@ -23,6 +23,11 @@ class ChunkReceiver {
   int _inFlightWrites = 0;
   bool _isClosing = false;
   bool _isFinalizing = false;
+  bool _isAborted = false;
+  bool _hasSparseGaps = false;
+  bool _checkResumeCalled = false;
+  bool _resumeApproved = false;
+  bool _isResuming = false;
 
   // Queue to synchronize concurrent writes from parallel data channels
   Future<void> _writeQueue = Future.value();
@@ -38,19 +43,34 @@ class ChunkReceiver {
   bool get isOpen => _isOpen;
 
   Future<int> checkResumeOffset() async {
+    _checkResumeCalled = true;
     final partFile = File(partFilePath);
     if (await partFile.exists()) {
       final len = await partFile.length();
       if (len > 0 && len <= expectedSize) {
         _bytesWritten = len;
+        _resumeApproved = true;
         AppLogger.info('Found existing partial file for $destinationPath with $len bytes');
         return len;
       }
+      if (len > expectedSize) {
+        AppLogger.warning(
+          'Deleting oversized partial file for $destinationPath ($len > $expectedSize bytes)',
+        );
+        try {
+          await partFile.delete();
+        } catch (e) {
+          AppLogger.warning('Could not delete oversized .part file $partFilePath: $e');
+        }
+      }
     }
+    _bytesWritten = 0;
+    _resumeApproved = false;
     return 0;
   }
 
-  Future<void> open() async {
+  Future<void> open({bool truncateIfNotResuming = false}) async {
+    if (_isAborted || _isFinalizing) return;
     if (_isOpen && _raf != null) return;
 
     final dir = Directory(File(destinationPath).parent.path);
@@ -59,9 +79,14 @@ class ChunkReceiver {
     }
 
     final partFile = File(partFilePath);
-    final existing = await partFile.exists() ? await partFile.length() : 0;
+    final rawExisting = await partFile.exists() ? await partFile.length() : 0;
+    final shouldTruncate = truncateIfNotResuming ||
+        rawExisting > expectedSize ||
+        (_checkResumeCalled && !_resumeApproved);
+    final existing = shouldTruncate ? 0 : rawExisting;
     _bytesWritten = existing;
     _baseBytes = existing;
+    _isResuming = existing > 0;
 
     // A fresh file is opened with random access so parallel range writers can
     // seek. Append mode ignores setPosition on Windows, which silently
@@ -70,24 +95,28 @@ class ChunkReceiver {
     _raf = await partFile.open(
       mode: existing == 0 ? FileMode.write : FileMode.append,
     );
+    _isClosing = false;
     _isOpen = true;
-    AppLogger.info('ChunkReceiver opened for $destinationPath (existing: $_bytesWritten / $expectedSize bytes)');
+    AppLogger.info('ChunkReceiver opened for $destinationPath (existing: $_bytesWritten / $expectedSize bytes, resuming: $_isResuming)');
   }
 
   Future<void> writeChunk({
     required int offset,
     required Uint8List data,
   }) {
+    if (_isAborted || _isFinalizing) {
+      return Future.value();
+    }
     _inFlightWrites++;
     final completer = Completer<void>();
 
     _writeQueue = _writeQueue.catchError((_) {}).then((_) async {
       try {
-        if (_isFinalizing) {
-          // The file is already closed and renamed; a late duplicate chunk
+        if (_isAborted || _isFinalizing) {
+          // The file is already aborted or finalized; a late duplicate chunk
           // must not reopen it (that is what made the rename fail on Windows).
           AppLogger.warning(
-            'Ignoring chunk for $destinationPath: file already finalized',
+            'Ignoring chunk for $destinationPath: receiver already ${_isAborted ? "aborted" : "finalized"}',
           );
           if (!completer.isCompleted) completer.complete();
           return;
@@ -95,9 +124,23 @@ class ChunkReceiver {
         if (!_isOpen || _raf == null) {
           await open();
         }
-        if (_raf == null) return;
+        if (_isAborted || _isFinalizing || _raf == null) {
+          if (!completer.isCompleted) completer.complete();
+          return;
+        }
 
-        _raf!.setPositionSync(offset);
+        if (_isResuming) {
+          if (offset != _bytesWritten) {
+            throw StateError(
+              'Out-of-order chunk on resumed file $destinationPath: offset=$offset expected=$_bytesWritten',
+            );
+          }
+        } else {
+          if (offset > _bytesWritten) {
+            _hasSparseGaps = true;
+          }
+          _raf!.setPositionSync(offset);
+        }
         _raf!.writeFromSync(data);
 
         final endPos = offset + data.length;
@@ -117,8 +160,9 @@ class ChunkReceiver {
     return completer.future;
   }
 
-  Future<bool> finalizeFile({Duration? timeout}) async {
+  Future<bool> finalizeFile({String? sha256Override, Duration? timeout}) async {
     try {
+      if (_isAborted) return false;
       AppLogger.info('finalizeFile entry: _bytesWritten=$_bytesWritten, inFlight=$_inFlightWrites, expectedSize=$expectedSize');
 
       // Wait for the queued writes to land instead of polling with a delay:
@@ -131,16 +175,22 @@ class ChunkReceiver {
       final effectiveTimeout = timeout ??
           Duration(seconds: math.max(60, (expectedSize / (10 * 1024 * 1024)).ceil()));
       final deadline = DateTime.now().add(effectiveTimeout);
-      while ((_baseBytes + _receivedBytes < expectedSize ||
-              _inFlightWrites > 0) &&
+      while (!_isAborted &&
+          (_baseBytes + _receivedBytes < expectedSize || _inFlightWrites > 0) &&
           DateTime.now().isBefore(deadline)) {
         await Future.delayed(const Duration(milliseconds: 4));
+      }
+
+      if (_isAborted) {
+        await _safeCloseRaf();
+        return false;
       }
 
       _isFinalizing = true;
       if (_raf != null) {
         await _safeCloseRaf();
-      } else if (!await File(partFilePath).exists()) {
+      } else if (_baseBytes + _receivedBytes >= expectedSize &&
+          !await File(partFilePath).exists()) {
         // A zero-byte file never receives a chunk, so create it here.
         await File(partFilePath).create(recursive: true);
       }
@@ -151,21 +201,40 @@ class ChunkReceiver {
         return false;
       }
 
+      if (_baseBytes + _receivedBytes < expectedSize) {
+        AppLogger.error(
+          'Incomplete transfer for $destinationPath: received ${_baseBytes + _receivedBytes} of $expectedSize bytes (possible sparse hole from dropped chunk)',
+        );
+        try {
+          await partFile.delete();
+        } catch (_) {}
+        return false;
+      }
+
       final actualSize = await partFile.length();
-      AppLogger.info('finalizeFile: partFile length is $actualSize, expectedSha256="$expectedSha256"');
+      final effectiveSha = (sha256Override != null && sha256Override.isNotEmpty)
+          ? sha256Override
+          : expectedSha256;
+      AppLogger.info('finalizeFile: partFile length is $actualSize, expectedSha256="$effectiveSha"');
       if (actualSize != expectedSize) {
         AppLogger.error('Size mismatch for $destinationPath: expected $expectedSize, got $actualSize');
+        try {
+          await partFile.delete();
+        } catch (_) {}
         return false;
       }
 
       // Verify SHA-256 if provided (runs in background isolate for large files to avoid UI stalls)
-      if (expectedSha256 != null && expectedSha256!.isNotEmpty) {
+      if (effectiveSha != null && effectiveSha.isNotEmpty) {
         AppLogger.info('Verifying SHA-256 for $destinationPath ($actualSize bytes)...');
         final actualSha = await _computeSha256(partFilePath, actualSize);
         AppLogger.info('finalizeFile: actualSha is $actualSha');
 
-        if (actualSha.toLowerCase() != expectedSha256!.toLowerCase()) {
-          AppLogger.error('Checksum verification failed for $destinationPath! Expected: $expectedSha256, Actual: $actualSha');
+        if (actualSha.toLowerCase() != effectiveSha.toLowerCase()) {
+          AppLogger.error('Checksum verification failed for $destinationPath! Expected: $effectiveSha, Actual: $actualSha');
+          try {
+            await partFile.delete();
+          } catch (_) {}
           return false;
         }
         AppLogger.info('Checksum verified successfully for $destinationPath');
@@ -233,6 +302,21 @@ class ChunkReceiver {
 
   Future<void> abort() async {
     if (_isFinalizing) return;
+    _isAborted = true;
+    await _writeQueue.catchError((_) {});
     await _safeCloseRaf();
+    // If parallel range writes left sparse holes in the .part file, resuming
+    // linearly from file.length() would silently corrupt the file on retry.
+    if (_hasSparseGaps) {
+      try {
+        final partFile = File(partFilePath);
+        if (await partFile.exists()) {
+          await partFile.delete();
+          AppLogger.info('Deleted incomplete sparse .part file for $destinationPath');
+        }
+      } catch (e) {
+        AppLogger.warning('Could not delete sparse .part file $partFilePath: $e');
+      }
+    }
   }
 }

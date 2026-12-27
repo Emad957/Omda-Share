@@ -94,9 +94,13 @@ void _cryptoPoolWorkerMain(SendPort readyPort) {
 
 class _PoolWorker {
   final ReceivePort replies = ReceivePort();
+  final ReceivePort exitPort = ReceivePort();
+  final ReceivePort errorPort = ReceivePort();
   final Map<int, Completer<Uint8List>> pending = {};
+  Isolate? isolate;
   SendPort? inbox;
   int load = 0;
+  bool disposed = false;
 }
 
 /// A small pool of long-lived crypto isolates.
@@ -111,61 +115,130 @@ class CryptoPool {
   final List<_PoolWorker> _workers = [];
   Future<void>? _startup;
   bool _starting = false;
+  int _generation = 0;
   int _nextId = 1;
 
   Future<void> _ensureStarted() {
     if (_workers.isNotEmpty) return Future.value();
-    return _startup ??= _start();
+    return _startup ??= _start(_generation);
   }
 
   /// Starts the isolates ahead of the first chunk.
   Future<void> warmUp() => _ensureStarted();
 
-  Future<void> _start() async {
+  void _teardownWorker(_PoolWorker worker, Object error) {
+    if (worker.disposed) return;
+    worker.disposed = true;
+    _workers.remove(worker);
+    final pendingEntries = worker.pending.values.toList();
+    worker.pending.clear();
+    worker.load = 0;
+    for (final completer in pendingEntries) {
+      if (!completer.isCompleted) {
+        completer.completeError(error);
+      }
+    }
+    try {
+      worker.isolate?.kill(priority: Isolate.immediate);
+    } catch (_) {}
+    worker.isolate = null;
+    worker.inbox = null;
+    worker.replies.close();
+    worker.exitPort.close();
+    worker.errorPort.close();
+    if (_workers.isEmpty && !_starting) {
+      _startup = null;
+    }
+  }
+
+  Future<void> _start(int generation) async {
     if (_starting) return;
     _starting = true;
 
-    final size = _workerCount();
-    for (var i = 0; i < size; i++) {
-      final worker = _PoolWorker();
-      final ready = Completer<SendPort>();
+    try {
+      final size = _workerCount();
+      for (var i = 0; i < size; i++) {
+        if (generation != _generation) break;
+        final worker = _PoolWorker();
+        final ready = Completer<SendPort>();
 
-      worker.replies.listen((dynamic message) {
-        if (message is SendPort) {
-          if (!ready.isCompleted) ready.complete(message);
-          return;
-        }
-        if (message is! List) return;
-        final id = message[0] as int;
-        final data =
-            message.length > 1 ? message[1] as TransferableTypedData? : null;
-        final completer = worker.pending.remove(id);
-        if (completer == null) return;
-        if (data == null) {
-          completer.completeError(StateError('crypto worker failed'));
-        } else {
-          completer.complete(data.materialize().asUint8List());
-        }
-      });
+        worker.replies.listen((dynamic message) {
+          if (message is SendPort) {
+            if (!ready.isCompleted) ready.complete(message);
+            return;
+          }
+          if (message is! List) return;
+          final id = message[0] as int;
+          final data =
+              message.length > 1 ? message[1] as TransferableTypedData? : null;
+          final completer = worker.pending.remove(id);
+          if (completer == null || completer.isCompleted) return;
+          if (data == null) {
+            completer.completeError(StateError('crypto worker failed'));
+          } else {
+            completer.complete(data.materialize().asUint8List());
+          }
+        });
 
-      try {
-        await Isolate.spawn(
-          _cryptoPoolWorkerMain,
-          worker.replies.sendPort,
-          debugName: 'omda-crypto-$i',
-        );
-        worker.inbox = await ready.future.timeout(
-          const Duration(seconds: 5),
-          onTimeout: () =>
-              throw TimeoutException('crypto worker $i did not start'),
-        );
-        _workers.add(worker);
-      } catch (_) {
-        worker.replies.close();
+        worker.exitPort.listen((_) {
+          final err = StateError('crypto worker $i exited unexpectedly');
+          if (!ready.isCompleted) ready.completeError(err);
+          _teardownWorker(worker, err);
+        });
+
+        worker.errorPort.listen((dynamic errPayload) {
+          final err = StateError('crypto worker $i error: $errPayload');
+          if (!ready.isCompleted) ready.completeError(err);
+          _teardownWorker(worker, err);
+        });
+
+        try {
+          worker.isolate = await Isolate.spawn(
+            _cryptoPoolWorkerMain,
+            worker.replies.sendPort,
+            onExit: worker.exitPort.sendPort,
+            onError: worker.errorPort.sendPort,
+            debugName: 'omda-crypto-$i',
+          );
+          if (generation != _generation) {
+            _teardownWorker(worker, StateError('crypto pool shut down'));
+            break;
+          }
+          worker.inbox = await ready.future.timeout(
+            const Duration(seconds: 5),
+            onTimeout: () =>
+                throw TimeoutException('crypto worker $i did not start'),
+          );
+          if (generation != _generation || worker.disposed) {
+            _teardownWorker(worker, StateError('crypto pool shut down'));
+            break;
+          }
+          _workers.add(worker);
+        } catch (e) {
+          _teardownWorker(worker, e);
+        }
+      }
+    } finally {
+      _starting = false;
+      if (_workers.isEmpty) {
+        _startup = null;
       }
     }
-    _starting = false;
   }
+
+  /// Kills all worker isolates and fails any pending requests.
+  void shutdown() {
+    _generation++;
+    _starting = false;
+    _startup = null;
+    final snapshot = List<_PoolWorker>.from(_workers);
+    for (final w in snapshot) {
+      _teardownWorker(w, StateError('crypto pool shut down'));
+    }
+    _workers.clear();
+  }
+
+  void dispose() => shutdown();
 
   int _workerCount() {
     int cores;
@@ -196,7 +269,7 @@ class CryptoPool {
   }) async {
     await _ensureStarted();
     final worker = _leastLoaded();
-    if (worker == null || worker.inbox == null) {
+    if (worker == null || worker.inbox == null || worker.disposed) {
       // No pool available: fall back to doing the work right here.
       return encrypt
           ? encryptChunkBytes(data, keyBytes, sequenceNumber, isSender)
@@ -210,15 +283,24 @@ class CryptoPool {
 
     // Explicit copy: see the class comment.
     final safeCopy = Uint8List.fromList(data);
-    worker.inbox!.send(<dynamic>[
-      id,
-      encrypt ? 0 : 1,
-      TransferableTypedData.fromList([safeCopy]),
-      keyBytes,
-      sequenceNumber,
-      isSender,
-      worker.replies.sendPort,
-    ]);
+    try {
+      worker.inbox!.send(<dynamic>[
+        id,
+        encrypt ? 0 : 1,
+        TransferableTypedData.fromList([safeCopy]),
+        keyBytes,
+        sequenceNumber,
+        isSender,
+        worker.replies.sendPort,
+      ]);
+    } catch (e) {
+      worker.pending.remove(id);
+      if (worker.load > 0) worker.load--;
+      _teardownWorker(worker, e);
+      return encrypt
+          ? encryptChunkBytes(data, keyBytes, sequenceNumber, isSender)
+          : decryptChunkBytes(data, keyBytes);
+    }
 
     return completer.future.whenComplete(() {
       if (worker.load > 0) worker.load--;

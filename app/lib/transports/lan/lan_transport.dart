@@ -28,6 +28,7 @@ class LanSocketConnection implements TransportConnection {
         }
       },
       onError: (err, st) {
+        if (_isClosed) return;
         AppLogger.error('Socket error on connection $_id', err, st);
         close(force: true);
       },

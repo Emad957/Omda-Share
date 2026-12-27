@@ -38,7 +38,7 @@ class SecurityException implements Exception {
 
 class TransferManager {
   final TransferTransport transport;
-  final DeviceInfo myDevice;
+  DeviceInfo myDevice;
   String saveDirectory;
   final Future<bool> Function(FileManifest manifest)? onApprovalRequired;
   final Future<void> Function(ReverseConnectSignal signal, {List<String>? targetIps})? onSendReverseSignal;
@@ -73,6 +73,7 @@ class TransferManager {
   final Map<String, ChunkReceiver> _activeReceivers = {};
   final Map<String, int> _activeResumeOffsets = {};
   final Map<String, Completer<TransportConnection>> _pendingReverseConnections = {};
+  final Map<String, Completer<bool>> _pendingPingPongs = {};
   final Map<String, TransportConnection> _standbyPeerConnections = {};
 
   bool _isPaused = false;
@@ -80,6 +81,9 @@ class TransferManager {
   bool _outboundTransferBusy = false;
   bool _inboundTransferBusy = false;
   TransportConnection? _activeControlConn;
+  List<TransportConnection> _activeDataConnections = [];
+  Future<void> _controlWriteChain = Future<void>.value();
+  bool _progressSendInFlight = false;
 
   // Speed calculation with 2.0s sliding window & EMA smoothing
   final SpeedCalculator _speedCalculator = SpeedCalculator(
@@ -129,12 +133,38 @@ class TransferManager {
               _activeSession!.status == TransferStatus.paused));
 
   void registerStandbyConnection(String deviceId, TransportConnection connection) {
+    final prev = _standbyPeerConnections.remove(deviceId);
+    if (prev != null &&
+        !identical(prev, connection) &&
+        !identical(prev, _activeControlConn) &&
+        !_activeDataConnections.contains(prev) &&
+        prev.isConnected) {
+      unawaited(
+        (prev is LanSocketConnection ? prev.close(force: true) : prev.close())
+            .catchError((_) {}),
+      );
+    }
     _standbyPeerConnections[deviceId] = connection;
     AppLogger.info('Registered standby peer channel for device $deviceId');
   }
 
   bool hasStandbyConnection(String deviceId) =>
       _standbyPeerConnections[deviceId]?.isConnected == true;
+
+  /// Waits for a reverse ping pong (`handshakeResponse` with `isPong: true`)
+  /// matching [sessionId]. Returns `false` on timeout.
+  Future<bool> waitForPingPong(
+    String sessionId, {
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final completer = Completer<bool>();
+    _pendingPingPongs[sessionId] = completer;
+    try {
+      return await completer.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      _pendingPingPongs.remove(sessionId);
+    }
+  }
 
   Future<void> startListening({int port = AppConstants.defaultTransferPort}) async {
     AppLogger.info('TransferManager startListening on port $port');
@@ -272,262 +302,318 @@ class TransferManager {
     _emitSession();
 
     TransportConnection? controlConn;
+    StreamSubscription<Uint8List>? ctrlSub;
     List<TransportConnection> dataConnections = [];
     Timer? stallWatchdog;
+    bool watchdogFired = false;
 
     void resetWatchdog(String stageName, {Duration timeout = const Duration(seconds: 8)}) {
       stallWatchdog?.cancel();
       stallWatchdog = Timer(timeout, () {
-        if (session.transferredBytes == 0 &&
+        if (!_isCancelled &&
+            session.totalBytes > 0 &&
+            session.transferredBytes == 0 &&
             session.stage != TransferStage.waitingApproval &&
             session.status != TransferStatus.completed &&
             session.status != TransferStatus.failed &&
             session.status != TransferStatus.cancelled) {
+          watchdogFired = true;
           final err = 'Transfer stalled (${timeout.inSeconds}s timeout) during stage [${session.stage.name}] to $targetEndpoint. Check Windows Firewall or local Wi-Fi router AP Isolation.';
           AppLogger.error(err);
+          _isCancelled = true;
           session.status = TransferStatus.failed;
+          session.stage = TransferStage.failed;
           session.errorMessage = err;
           session.endTime = DateTime.now();
           _stopSpeedMonitoring();
           _emitSession();
-          try { controlConn?.close(); } catch (_) {}
+          _forceCloseConnections(dataConnections, controlConn);
         }
       });
     }
 
     try {
       AppLogger.info('Initiating transfer session $sessionId to ${targetDevice.name} at $targetEndpoint');
-      resetWatchdog('connecting');
 
-      // Check if we already have an active standby connection from the peer (Instant VPN/Firewall bypass).
-      // When targeting a direct P2P / Hotspot address (192.168.49.* / .43.*), only reuse a standby
-      // socket that is ALSO on that direct link — never hijack back onto the slow router LAN socket.
-      final targetIsDirectLink = targetDevice.ipAddresses.any(
-        (ip) => ip.startsWith('192.168.49.') || ip.startsWith('192.168.43.'),
-      );
-      final existingStandby = _standbyPeerConnections[targetDevice.id];
-      final standbyMatchesDirectLink = !targetIsDirectLink ||
-          (existingStandby is LanSocketConnection &&
-              (existingStandby.remoteAddress.startsWith('192.168.49.') ||
-                  existingStandby.remoteAddress.startsWith('192.168.43.')));
+      bool approvalReached = false;
+      bool forceFreshConnect = false;
+      late Map<String, int> resumeOffsets;
+      late SecretKey sessionKey;
 
-      if (existingStandby != null &&
-          existingStandby.isConnected &&
-          standbyMatchesDirectLink) {
-        AppLogger.info('Reusing active pre-connected standby TCP channel from ${targetDevice.name}!');
-        controlConn = _standbyPeerConnections.remove(targetDevice.id)!;
-        _activeControlConn = controlConn;
-        session.activeEndpoint = '$targetEndpoint (Standby Channel - Instant VPN Bypass)';
-      } else {
-        if (existingStandby != null && !standbyMatchesDirectLink) {
-          _standbyPeerConnections.remove(targetDevice.id);
-          try { await existingStandby.close(); } catch (_) {}
-        }
-        // 1. TCP Connect (Direct with snappy timeout, automatic Reverse TCP fallback for VPN/Proxy bypass)
+      for (int attempt = 0; attempt < 2; attempt++) {
+        bool usedStandby = false;
         try {
-          controlConn = await transport.connect(targetDevice: targetDevice);
-          _activeControlConn = controlConn;
-          AppLogger.info('TCP Control channel established to $targetEndpoint');
-        } catch (directErr) {
-          AppLogger.warning('Direct TCP connect to ${targetDevice.name} ($targetEndpoint) failed: $directErr. Triggering Reverse Connection Fallback (VPN/Proxy bypass)...');
+          resetWatchdog('connecting');
 
-          if (onSendReverseSignal != null) {
-            session.stage = TransferStage.connecting;
-            session.activeEndpoint = '${targetDevice.name} (Reverse Channel Fallback...)';
-            _emitSession();
+          // Check if we already have an active standby connection from the peer (Instant VPN/Firewall bypass).
+          // When targeting a direct P2P / Hotspot address (192.168.49.* / .43.*), only reuse a standby
+          // socket that is ALSO on that direct link — never hijack back onto the slow router LAN socket.
+          final targetIsDirectLink = targetDevice.ipAddresses.any(
+            (ip) =>
+                ip.startsWith('192.168.49.') ||
+                ip.startsWith('192.168.43.') ||
+                ip.startsWith('192.168.137.'),
+          );
+          final existingStandby =
+              forceFreshConnect ? null : _standbyPeerConnections[targetDevice.id];
+          final standbyRemoteIp = existingStandby is LanSocketConnection
+              ? existingStandby.remoteAddress.replaceFirst('::ffff:', '')
+              : '';
+          final standbyMatchesDirectLink = !targetIsDirectLink ||
+              (standbyRemoteIp.startsWith('192.168.49.') ||
+                  standbyRemoteIp.startsWith('192.168.43.') ||
+                  standbyRemoteIp.startsWith('192.168.137.'));
 
-            // Reset watchdog with a generous 15-second window so reverse connection has time to complete
-            resetWatchdog('reverse_connecting', timeout: const Duration(seconds: 15));
-
-            final reverseCompleter = Completer<TransportConnection>();
-            _pendingReverseConnections[sessionId] = reverseCompleter;
-
-            final rawMyIps = await NetworkInterfaceHelper.getLocalIPv4Addresses();
-            final myIps = NetworkInterfaceHelper.prioritizeTargetIps(
-              rawMyIps,
-              targetDevice.ipAddresses,
-            );
-            final reverseSignal = ReverseConnectSignal(
-              targetDeviceId: targetDevice.id,
-              sessionId: sessionId,
-              senderDevice: myDevice,
-              senderIps: myIps,
-              senderPort: transport.boundPort ?? AppConstants.defaultTransferPort,
-            );
-
-            await onSendReverseSignal!(reverseSignal, targetIps: targetDevice.ipAddresses);
-
-            try {
-              controlConn = await reverseCompleter.future.timeout(const Duration(seconds: 10));
-              _activeControlConn = controlConn;
-              session.activeEndpoint = '$targetEndpoint (Reverse TCP Channel - VPN Bypass Active)';
-              AppLogger.info('Successfully established Reverse TCP channel from ${targetDevice.name}!');
-            } catch (reverseTimeout) {
-              _pendingReverseConnections.remove(sessionId);
-              throw Exception('Could not connect to ${targetDevice.name}: Direct TCP timed out ($directErr) and Reverse TCP timed out. Please check if both devices are on the same Wi-Fi network and OmdaShare is running.');
-            }
+          if (existingStandby != null &&
+              existingStandby.isConnected &&
+              standbyMatchesDirectLink) {
+            AppLogger.info('Reusing active pre-connected standby TCP channel from ${targetDevice.name}!');
+            controlConn = _standbyPeerConnections.remove(targetDevice.id)!;
+            _activeControlConn = controlConn;
+            usedStandby = true;
+            session.activeEndpoint = '$targetEndpoint (Standby Channel - Instant VPN Bypass)';
           } else {
-            rethrow;
-          }
-        }
-      }
+            if (existingStandby != null && !standbyMatchesDirectLink) {
+              _standbyPeerConnections.remove(targetDevice.id);
+              try { await existingStandby.close(); } catch (_) {}
+            }
+            // 1. TCP Connect (Direct with snappy timeout, automatic Reverse TCP fallback for VPN/Proxy bypass)
+            try {
+              controlConn = await transport.connect(targetDevice: targetDevice);
+              if (_isCancelled) {
+                await controlConn.close();
+                throw StateError('Transfer cancelled during connect');
+              }
+              _activeControlConn = controlConn;
+              AppLogger.info('TCP Control channel established to $targetEndpoint');
+            } catch (directErr) {
+              AppLogger.warning('Direct TCP connect to ${targetDevice.name} ($targetEndpoint) failed: $directErr. Triggering Reverse Connection Fallback (VPN/Proxy bypass)...');
 
-      final ctrlDecoder = PacketStreamDecoder();
-      controlConn.incomingStream.listen((data) {
-        final packets = ctrlDecoder.feed(data);
-        for (final p in packets) {
-          final isTerminal = session.status == TransferStatus.completed ||
-              session.status == TransferStatus.failed ||
-              session.status == TransferStatus.cancelled;
-          if (isTerminal) continue;
+              if (onSendReverseSignal != null) {
+                session.stage = TransferStage.connecting;
+                session.activeEndpoint = '${targetDevice.name} (Reverse Channel Fallback...)';
+                _emitSession();
 
-          if (p.type == PacketType.transferProgress) {
-            final json = p.asJson;
-            final rxTransferred = json['transferredBytes'] as int?;
-            final rxSpeed = (json['currentSpeed'] as num?)?.toDouble();
-            final rxEta = json['etaSeconds'] as int?;
-            final rxFileBytes = json['fileBytes'] as Map<String, dynamic>?;
+                // Reset watchdog with a generous 15-second window so reverse connection has time to complete
+                resetWatchdog('reverse_connecting', timeout: const Duration(seconds: 15));
 
-            if (rxTransferred != null) session.transferredBytes = rxTransferred;
-            if (rxSpeed != null) session.currentSpeedBytesPerSec = rxSpeed;
-            if (rxEta != null) session.etaSeconds = rxEta;
-            if (rxFileBytes != null) {
-              for (final entry in rxFileBytes.entries) {
-                session.fileBytesTransferred[entry.key] = (entry.value as num).toInt();
+                final reverseCompleter = Completer<TransportConnection>();
+                _pendingReverseConnections[sessionId] = reverseCompleter;
+
+                final rawMyIps = await NetworkInterfaceHelper.getLocalIPv4Addresses();
+                final myIps = NetworkInterfaceHelper.prioritizeTargetIps(
+                  rawMyIps,
+                  targetDevice.ipAddresses,
+                );
+                final reverseSignal = ReverseConnectSignal(
+                  targetDeviceId: targetDevice.id,
+                  sessionId: sessionId,
+                  senderDevice: myDevice,
+                  senderIps: myIps,
+                  senderPort: transport.boundPort ?? AppConstants.defaultTransferPort,
+                );
+
+                await onSendReverseSignal!(reverseSignal, targetIps: targetDevice.ipAddresses);
+
+                try {
+                  controlConn = await reverseCompleter.future.timeout(const Duration(seconds: 10));
+                  _activeControlConn = controlConn;
+                  session.activeEndpoint = '$targetEndpoint (Reverse TCP Channel - VPN Bypass Active)';
+                  AppLogger.info('Successfully established Reverse TCP channel from ${targetDevice.name}!');
+                } catch (reverseTimeout) {
+                  _pendingReverseConnections.remove(sessionId);
+                  throw Exception('Could not connect to ${targetDevice.name}: Direct TCP timed out ($directErr) and Reverse TCP timed out. Please check if both devices are on the same Wi-Fi network and OmdaShare is running.');
+                }
+              } else {
+                rethrow;
               }
             }
-            _emitSession();
-          } else if (p.type == PacketType.pauseTransfer) {
-            _isPaused = true;
-            session.status = TransferStatus.paused;
-            _emitSession();
-          } else if (p.type == PacketType.resumeTransfer) {
-            _isPaused = false;
-            session.status = TransferStatus.transferring;
-            _emitSession();
-          } else if (p.type == PacketType.cancelTransfer) {
-            _isCancelled = true;
-            session.status = TransferStatus.cancelled;
-            session.stage = TransferStage.failed;
-            session.errorMessage = 'PEER_CANCELLED';
-            session.endTime = DateTime.now();
-            _stopSpeedMonitoring();
-            _emitSession();
           }
+
+          await ctrlSub?.cancel();
+          final ctrlDecoder = PacketStreamDecoder();
+          ctrlSub = controlConn.incomingStream.listen((data) {
+            final packets = ctrlDecoder.feed(data);
+            for (final pkt in packets) {
+              final isTerminal = session.status == TransferStatus.completed ||
+                  session.status == TransferStatus.failed ||
+                  session.status == TransferStatus.cancelled;
+              if (isTerminal) continue;
+
+              try {
+                if (pkt.type == PacketType.transferProgress) {
+                  final json = pkt.asJson;
+                  final rxTransferred = (json['transferredBytes'] as num?)?.toInt();
+                  final rxSpeed = (json['currentSpeed'] as num?)?.toDouble();
+                  final rxEta = (json['etaSeconds'] as num?)?.toInt();
+                  final rxFileBytes = json['fileBytes'] as Map<String, dynamic>?;
+
+                  if (rxTransferred != null) session.transferredBytes = rxTransferred;
+                  if (rxSpeed != null) session.currentSpeedBytesPerSec = rxSpeed;
+                  if (rxEta != null) session.etaSeconds = rxEta;
+                  if (rxFileBytes != null) {
+                    for (final entry in rxFileBytes.entries) {
+                      session.fileBytesTransferred[entry.key] = (entry.value as num).toInt();
+                    }
+                  }
+                  _emitSession();
+                } else if (pkt.type == PacketType.pauseTransfer) {
+                  _isPaused = true;
+                  session.status = TransferStatus.paused;
+                  _emitSession();
+                } else if (pkt.type == PacketType.resumeTransfer) {
+                  _isPaused = false;
+                  session.status = TransferStatus.transferring;
+                  _emitSession();
+                } else if (pkt.type == PacketType.cancelTransfer) {
+                  _isCancelled = true;
+                  _isPaused = false;
+                  stallWatchdog?.cancel();
+                  session.status = TransferStatus.cancelled;
+                  session.stage = TransferStage.failed;
+                  session.errorMessage = 'PEER_CANCELLED';
+                  session.endTime = DateTime.now();
+                  _stopSpeedMonitoring();
+                  _emitSession();
+                  _forceCloseConnections(_activeDataConnections, _activeControlConn ?? controlConn);
+                }
+              } catch (e) {
+                AppLogger.warning('Malformed control packet ${pkt.type.name}: $e');
+              }
+            }
+          });
+
+          // 2. Handshake Request
+          session.stage = TransferStage.handshake;
+          resetWatchdog('handshake');
+          _emitSession();
+
+          final handshakePacket = ProtocolPacket.fromJson(PacketType.handshakeRequest, {
+            'sessionId': sessionId,
+            'senderDevice': myDevice.toJson(),
+            'publicKey': base64Encode(myPublicKeyBytes),
+            'requireEncryption': requireEncryption,
+          });
+          await _sendControlPacket(controlConn, handshakePacket, flush: true);
+          AppLogger.info('Sent handshakeRequest to $targetEndpoint');
+
+          // Wait for Handshake Response
+          final handshakeResponse = await _waitForPacket(
+            controlConn,
+            PacketType.handshakeResponse,
+            timeout: const Duration(seconds: 15),
+          );
+
+          final hsJson = handshakeResponse.asJson;
+          final bool accepted = hsJson['accepted'] as bool? ?? false;
+          if (!accepted) {
+            final reason = hsJson['reason'] as String? ?? 'Receiver rejected handshake';
+            throw Exception(reason);
+          }
+
+          // 3. Key Exchange & PIN Derivation
+          session.stage = TransferStage.keyExchange;
+          resetWatchdog('keyExchange');
+          _emitSession();
+
+          final receiverPublicKeyBase64 = hsJson['publicKey'] as String?;
+          if (receiverPublicKeyBase64 == null) {
+            throw SecurityException('Receiver did not provide encryption public key');
+          }
+
+          final receiverPublicKeyBytes = base64Decode(receiverPublicKeyBase64);
+          sessionKey = await EncryptionService.deriveSessionKey(
+            myKeyPair: myKeyPair,
+            peerPublicKeyBytes: receiverPublicKeyBytes,
+            sessionId: sessionId,
+          );
+
+          final pin = await EncryptionService.deriveVerificationPin(
+            sessionKey: sessionKey,
+            sessionId: sessionId,
+          );
+
+          final updatedManifest = FileManifest(
+            sessionId: sessionId,
+            senderDevice: myDevice,
+            files: files,
+            pairingCode: pin,
+          );
+
+          session.manifest = updatedManifest;
+          _activeSessionKey = sessionKey;
+          AppLogger.info('Key exchange success! Derived PIN: $pin for session $sessionId');
+          _emitSession();
+
+          // 4. Manifest Exchange
+          session.stage = TransferStage.manifestNegotiation;
+          resetWatchdog('manifest');
+          _emitSession();
+
+          final manifestPacket = ProtocolPacket.fromJson(
+            PacketType.manifestRequest,
+            updatedManifest.toJson(),
+          );
+          await _sendControlPacket(controlConn, manifestPacket, flush: true);
+          AppLogger.info('Sent manifestRequest (${files.length} files, ${manifest.totalBytes} bytes) to $targetEndpoint');
+
+          // Wait for Manifest Response (Recipient may take up to 60s to inspect files and tap Accept)
+          session.stage = TransferStage.waitingApproval;
+          stallWatchdog?.cancel(); // Do not stall while user is actively reviewing approval prompt
+          approvalReached = true;
+          _emitSession();
+
+          final manifestResponse = await _waitForPacket(
+            controlConn,
+            PacketType.manifestResponse,
+            timeout: const Duration(seconds: 60),
+          );
+
+          final mfJson = manifestResponse.asJson;
+          final mfAccepted = mfJson['accepted'] as bool? ?? false;
+          if (!mfAccepted) {
+            final reason = mfJson['reason'] as String? ?? 'Transfer declined by receiver';
+            throw Exception(reason);
+          }
+
+          resumeOffsets = (mfJson['resumeOffsets'] as Map<String, dynamic>?)?.map(
+                (k, v) => MapEntry(k, (v as num).toInt().clamp(0, 1 << 62)),
+              ) ??
+              {};
+
+          AppLogger.info('Manifest accepted by receiver. Resume offsets: $resumeOffsets');
+          break;
+        } catch (e) {
+          if (attempt == 0 && usedStandby && !approvalReached && !_isCancelled && !watchdogFired) {
+            AppLogger.warning(
+              'Reused standby channel to ${targetDevice.name} failed before approval ($e); retrying with a fresh TCP connection...',
+            );
+            await ctrlSub?.cancel();
+            ctrlSub = null;
+            _forceCloseConnections(const [], controlConn);
+            controlConn = null;
+            _activeControlConn = null;
+            forceFreshConnect = true;
+            continue;
+          }
+          rethrow;
         }
-      });
-
-      // 2. Handshake Request
-      session.stage = TransferStage.handshake;
-      resetWatchdog('handshake');
-      _emitSession();
-
-      final handshakePacket = ProtocolPacket.fromJson(PacketType.handshakeRequest, {
-        'sessionId': sessionId,
-        'senderDevice': myDevice.toJson(),
-        'publicKey': base64Encode(myPublicKeyBytes),
-        'requireEncryption': requireEncryption,
-      });
-      await controlConn.sendData(handshakePacket.toBytes());
-      await controlConn.flush();
-      AppLogger.info('Sent handshakeRequest to $targetEndpoint');
-
-      // Wait for Handshake Response
-      final handshakeResponse = await _waitForPacket(
-        controlConn,
-        PacketType.handshakeResponse,
-        timeout: const Duration(seconds: 15),
-      );
-
-      final hsJson = handshakeResponse.asJson;
-      final bool accepted = hsJson['accepted'] as bool? ?? false;
-      if (!accepted) {
-        final reason = hsJson['reason'] as String? ?? 'Receiver rejected handshake';
-        throw Exception(reason);
       }
-
-      // 3. Key Exchange & PIN Derivation
-      session.stage = TransferStage.keyExchange;
-      resetWatchdog('keyExchange');
-      _emitSession();
-
-      final receiverPublicKeyBase64 = hsJson['publicKey'] as String?;
-      if (receiverPublicKeyBase64 == null) {
-        throw SecurityException('Receiver did not provide encryption public key');
-      }
-
-      final receiverPublicKeyBytes = base64Decode(receiverPublicKeyBase64);
-      final sessionKey = await EncryptionService.deriveSessionKey(
-        myKeyPair: myKeyPair,
-        peerPublicKeyBytes: receiverPublicKeyBytes,
-        sessionId: sessionId,
-      );
-
-      final pin = await EncryptionService.deriveVerificationPin(
-        sessionKey: sessionKey,
-        sessionId: sessionId,
-      );
-
-      final updatedManifest = FileManifest(
-        sessionId: sessionId,
-        senderDevice: myDevice,
-        files: files,
-        pairingCode: pin,
-      );
-
-      session.manifest = updatedManifest;
-      _activeSessionKey = sessionKey;
-      AppLogger.info('Key exchange success! Derived PIN: $pin for session $sessionId');
-      _emitSession();
-
-      // 4. Manifest Exchange
-      session.stage = TransferStage.manifestNegotiation;
-      resetWatchdog('manifest');
-      _emitSession();
-
-      final manifestPacket = ProtocolPacket.fromJson(
-        PacketType.manifestRequest,
-        updatedManifest.toJson(),
-      );
-      await controlConn.sendData(manifestPacket.toBytes());
-      await controlConn.flush();
-      AppLogger.info('Sent manifestRequest (${files.length} files, ${manifest.totalBytes} bytes) to $targetEndpoint');
-
-      // Wait for Manifest Response (Recipient may take up to 60s to inspect files and tap Accept)
-      session.stage = TransferStage.waitingApproval;
-      stallWatchdog?.cancel(); // Do not stall while user is actively reviewing approval prompt
-      _emitSession();
-
-      final manifestResponse = await _waitForPacket(
-        controlConn,
-        PacketType.manifestResponse,
-        timeout: const Duration(seconds: 60),
-      );
-
-      final mfJson = manifestResponse.asJson;
-      final mfAccepted = mfJson['accepted'] as bool? ?? false;
-      if (!mfAccepted) {
-        final reason = mfJson['reason'] as String? ?? 'Transfer declined by receiver';
-        throw Exception(reason);
-      }
-
-      final resumeOffsets = (mfJson['resumeOffsets'] as Map<String, dynamic>?)?.map(
-            (k, v) => MapEntry(k, v as int),
-          ) ??
-          {};
-
-      AppLogger.info('Manifest accepted by receiver. Resume offsets: $resumeOffsets');
 
       // 5. Open Parallel Data Channels
       session.stage = TransferStage.dataChannels;
       resetWatchdog('dataChannels', timeout: const Duration(seconds: 15));
       _emitSession();
 
-      if (parallelStreams > 1) {
-        final dataTarget = (controlConn is LanSocketConnection &&
-                controlConn.remoteAddress.isNotEmpty &&
-                controlConn.remoteAddress != '127.0.0.1')
-            ? targetDevice.copyWith(ipAddresses: [controlConn.remoteAddress])
+      final hasAnyResume = resumeOffsets.values.any((off) => off > 0);
+      final allResumed = files.every((f) => (resumeOffsets[f.id] ?? 0) > 0);
+      final activeControlConn = controlConn!;
+      if (parallelStreams > 1 && !(hasAnyResume && allResumed)) {
+        final rawRemote = activeControlConn is LanSocketConnection
+            ? activeControlConn.remoteAddress.replaceFirst('::ffff:', '')
+            : '';
+        final dataTarget = (rawRemote.isNotEmpty && rawRemote != '127.0.0.1')
+            ? targetDevice.copyWith(ipAddresses: [rawRemote])
             : targetDevice;
         try {
           dataConnections = await transport.connectDataChannels(
@@ -537,29 +623,34 @@ class TransferManager {
           AppLogger.info('Connected ${dataConnections.length} parallel data channels');
         } catch (e) {
           AppLogger.warning('Failed to open secondary data channels, falling back to control channel: $e');
-          dataConnections = [controlConn];
+          dataConnections = [activeControlConn];
         }
       }
 
       if (_isCancelled ||
           session.status == TransferStatus.failed ||
           session.status == TransferStatus.cancelled ||
-          !controlConn.isConnected) {
+          !activeControlConn.isConnected) {
         throw StateError('Transfer aborted before streaming (${session.status.name})');
       }
 
       if (dataConnections.isEmpty) {
-        dataConnections = [controlConn];
+        dataConnections = [activeControlConn];
       }
+      _activeDataConnections = List<TransportConnection>.from(dataConnections);
 
       session.stage = TransferStage.firstChunk;
-      resetWatchdog('firstChunk');
+      if (session.totalBytes == 0) {
+        stallWatchdog?.cancel();
+      } else {
+        resetWatchdog('firstChunk');
+      }
       _emitSession();
 
       // 6. Execute File Streaming
       await _executeFileStreaming(
         session: session,
-        controlConn: controlConn,
+        controlConn: activeControlConn,
         dataConnections: dataConnections,
         resumeOffsets: resumeOffsets,
         sessionKey: sessionKey,
@@ -583,24 +674,27 @@ class TransferManager {
       final completePacket = ProtocolPacket.fromJson(PacketType.transferComplete, {
         'sessionId': sessionId,
       });
-      await controlConn.sendData(completePacket.toBytes());
-      await controlConn.flush();
+      await _sendControlPacket(activeControlConn, completePacket, flush: true);
 
       AppLogger.info('Transfer session $sessionId completed successfully! Total bytes: ${session.transferredBytes}');
     } catch (e, st) {
       stallWatchdog?.cancel();
       AppLogger.error('Transfer session $sessionId failed during stage [${session.stage.name}]', e, st);
-      session.status = _isCancelled ? TransferStatus.cancelled : TransferStatus.failed;
-      session.stage = TransferStage.failed;
-      session.errorMessage = e.toString();
-      session.endTime = DateTime.now();
+      if (!watchdogFired) {
+        session.status = _isCancelled ? TransferStatus.cancelled : TransferStatus.failed;
+        session.stage = TransferStage.failed;
+        session.errorMessage = e.toString();
+        session.endTime = DateTime.now();
+      }
       _stopSpeedMonitoring();
       _emitSession();
       rethrow;
     } finally {
       _outboundTransferBusy = false;
       stallWatchdog?.cancel();
+      await ctrlSub?.cancel();
       _activeControlConn = null;
+      _activeDataConnections = [];
       for (final dc in dataConnections) {
         if (dc != controlConn) {
           try { await dc.close(); } catch (err) { AppLogger.warning('Error closing data channel: $err'); }
@@ -672,13 +766,13 @@ class TransferManager {
             await raf.setPosition(rangeStart);
             final buf = Uint8List(AppConstants.defaultChunkSize);
             int curr = rangeStart;
-            int workerSeq = streamIndex * 2000000;
 
             try {
               while (curr < rangeEnd && !_isCancelled) {
-                while (_isPaused) {
+                while (_isPaused && !_isCancelled) {
                   await Future.delayed(const Duration(milliseconds: 200));
                 }
+                if (_isCancelled) break;
 
                 final toRead = min(rangeEnd - curr, buf.length);
                 final bytesRead = await raf.readInto(buf, 0, toRead);
@@ -693,16 +787,16 @@ class TransferManager {
 
                 final Uint8List frame;
                 if (requireEncryption) {
-                  final encryptedBytes = await EncryptionService.encryptPayload(
-                    plaintext: chunkData,
-                    secretKey: sessionKey,
-                    sequenceNumber: workerSeq++,
-                    isSender: true,
-                  );
-                  frame = ProtocolPacket.encodeEncryptedChunkFrame(
+                  // Single monotonic session counter prevents nonce reuse across
+                  // parallel streams and across multiple files in the same session.
+                  final seq = chunkSequence++;
+                  frame = await EncryptionService.encryptChunkFrame(
                     fileId: file.id,
                     offset: curr,
-                    encryptedData: encryptedBytes,
+                    plaintext: chunkData,
+                    secretKey: sessionKey,
+                    sequenceNumber: seq,
+                    isSender: true,
                   );
                 } else {
                   frame = ProtocolPacket.encodeChunkFrame(
@@ -734,6 +828,11 @@ class TransferManager {
 
         AppLogger.info('Finished parallel streaming for ${file.name}');
       } else {
+        // Resumed files are appended sequentially on the receiver, so always
+        // stream them over a single TCP socket to preserve byte order.
+        final seqConnections = startOffset > 0
+            ? <TransportConnection>[controlConn]
+            : dataConnections;
         final streamer = ChunkStreamer(
           filePath: localPath,
           chunkSize: AppConstants.defaultChunkSize,
@@ -745,9 +844,10 @@ class TransferManager {
 
           while (!streamer.isFinished) {
             if (_isCancelled) throw Exception('Transfer cancelled by user');
-            while (_isPaused) {
+            while (_isPaused && !_isCancelled) {
               await Future.delayed(const Duration(milliseconds: 200));
             }
+            if (_isCancelled) throw Exception('Transfer cancelled by user');
 
             final chunkResult = await streamer.readNextChunk();
             if (chunkResult == null) break;
@@ -760,17 +860,13 @@ class TransferManager {
             final Uint8List frame;
 
             if (requireEncryption) {
-              final encryptedBytes = await EncryptionService.encryptPayload(
+              frame = await EncryptionService.encryptChunkFrame(
+                fileId: file.id,
+                offset: chunkResult.offset,
                 plaintext: chunkResult.data,
                 secretKey: sessionKey,
                 sequenceNumber: chunkSequence++,
                 isSender: true,
-              );
-
-              frame = ProtocolPacket.encodeEncryptedChunkFrame(
-                fileId: file.id,
-                offset: chunkResult.offset,
-                encryptedData: encryptedBytes,
               );
             } else {
               frame = ProtocolPacket.encodeChunkFrame(
@@ -780,7 +876,7 @@ class TransferManager {
               );
             }
 
-            final activeConn = dataConnections[channelIndex % dataConnections.length];
+            final activeConn = seqConnections[channelIndex % seqConnections.length];
             channelIndex++;
 
             await activeConn.sendData(frame);
@@ -807,8 +903,7 @@ class TransferManager {
         'fileId': file.id,
         'sha256': calculatedSha,
       });
-      await controlConn.sendData(completePacket.toBytes());
-      await controlConn.flush();
+      await _sendControlPacket(controlConn, completePacket, flush: true);
 
       // Dynamic timeout for file verification on receiver (e.g. 1.47 GB requires up to 120s on mobile storage)
       final verifyTimeoutSeconds = max(60, (file.size / (10 * 1024 * 1024)).ceil());
@@ -855,6 +950,7 @@ class TransferManager {
     Future<void> chunkChain = Future<void>.value();
     AppLogger.info('Handling inbound connection: ${connection.id}');
 
+    String? registeredStandbyPeerId;
     connection.incomingStream.listen((data) async {
       final packets = decoder.feed(data);
       for (final packet in packets) {
@@ -868,6 +964,21 @@ class TransferManager {
               return;
             }
           }
+        } else if (packet.type == PacketType.handshakeResponse) {
+          try {
+            final json = packet.asJson;
+            final reqSessionId = json['sessionId'] as String?;
+            if (json['isPong'] == true &&
+                reqSessionId != null &&
+                _pendingPingPongs.containsKey(reqSessionId)) {
+              final completer = _pendingPingPongs.remove(reqSessionId);
+              if (completer != null && !completer.isCompleted) {
+                completer.complete(true);
+              }
+              await connection.close();
+              return;
+            }
+          } catch (_) {}
         } else if (packet.type == PacketType.handshakeRequest) {
           await _handleInboundHandshake(connection, packet);
         } else if (packet.type == PacketType.encryptedChunkData) {
@@ -875,6 +986,11 @@ class TransferManager {
               .then((_) => _handleEncryptedChunkReceived(packet))
               .catchError((e, st) {
             AppLogger.error('Encrypted chunk handling error on ${connection.id}', e, st);
+            final s = _activeSession;
+            if (s != null) {
+              _failStalledSession(s, 'Encrypted chunk error: $e');
+            }
+            _forceCloseConnections([connection], _activeControlConn);
           });
         } else if (packet.type == PacketType.chunkData) {
           if (requireEncryption) {
@@ -886,12 +1002,18 @@ class TransferManager {
               .then((_) => _handleUnencryptedChunkReceived(packet))
               .catchError((e, st) {
             AppLogger.error('Chunk handling error on ${connection.id}', e, st);
+            final s = _activeSession;
+            if (s != null) {
+              _failStalledSession(s, 'Chunk write error: $e');
+            }
+            _forceCloseConnections([connection], _activeControlConn);
           });
         } else if (packet.type == PacketType.keepAlive) {
           final json = packet.asJson;
           final devId = json['deviceId'] as String?;
           if (devId != null && devId.isNotEmpty) {
-            _standbyPeerConnections[devId] = connection;
+            registeredStandbyPeerId = devId;
+            registerStandbyConnection(devId, connection);
             AppLogger.info('Registered standby peer channel from $devId (${connection.id})');
           }
           final rawDevice = json['device'];
@@ -899,7 +1021,7 @@ class TransferManager {
             try {
               var peer = DeviceInfo.fromJson(rawDevice);
               if (connection is LanSocketConnection) {
-                final remoteIp = connection.remoteAddress;
+                final remoteIp = connection.remoteAddress.replaceFirst('::ffff:', '');
                 if (remoteIp.isNotEmpty && remoteIp != '127.0.0.1') {
                   peer = peer.copyWith(
                     ipAddresses: [remoteIp, ...peer.ipAddresses.where((e) => e != remoteIp)],
@@ -956,6 +1078,10 @@ class TransferManager {
     }, onError: (err, st) {
       AppLogger.error('Inbound connection stream error on ${connection.id}', err, st);
     }, onDone: () {
+      if (registeredStandbyPeerId != null &&
+          identical(_standbyPeerConnections[registeredStandbyPeerId], connection)) {
+        _standbyPeerConnections.remove(registeredStandbyPeerId);
+      }
       AppLogger.info('Inbound connection ${connection.id} closed');
     });
   }
@@ -969,8 +1095,9 @@ class TransferManager {
     if (signal.isPing) {
       AppLogger.info('Handling reverse pairing ping probe for session ${signal.sessionId} from ${signal.senderDevice.name}');
       for (final ip in signal.senderIps) {
+        Socket? socket;
         try {
-          final socket = await Socket.connect(ip, signal.senderPort, timeout: const Duration(seconds: 3));
+          socket = await Socket.connect(ip, signal.senderPort, timeout: const Duration(seconds: 3));
           final pongResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
             'accepted': true,
             'sessionId': signal.sessionId,
@@ -979,18 +1106,18 @@ class TransferManager {
           });
           socket.add(pongResp.toBytes());
           await socket.flush();
-          await socket.close();
           AppLogger.info('Sent reverse pairing pong probe to $ip:${signal.senderPort}');
           return;
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          try { await socket?.close(); } catch (_) { socket?.destroy(); }
+        }
       }
       return;
     }
 
     // 2. For file transfers: do not interrupt an existing active transfer
-    if (_activeSession != null &&
-        (_activeSession!.status == TransferStatus.transferring ||
-         _activeSession!.status == TransferStatus.connecting)) {
+    if (hasActiveTransfer) {
       AppLogger.warning('Ignored ReverseConnectSignal for session ${signal.sessionId}: already in active transfer');
       return;
     }
@@ -1041,8 +1168,15 @@ class TransferManager {
         'sessionId': signal.sessionId,
         'receiverDevice': myDevice.toJson(),
       });
-      await connection.sendData(ackPacket.toBytes());
-      await connection.flush();
+      try {
+        await connection.sendData(ackPacket.toBytes());
+        await connection.flush();
+      } catch (e) {
+        _recentReverseSessions.remove(signal.sessionId);
+        AppLogger.warning('Failed sending reverseConnectAck on $connId: $e');
+        await connection.close(force: true);
+        return;
+      }
 
       // Bind this outbound connection to our receiver listener
       handleInboundConnection(connection);
@@ -1062,7 +1196,7 @@ class TransferManager {
     // Ensure the sender's actual TCP remote IP on this direct link is known
     // so this receiver can initiate subsequent transfers back to the sender.
     if (controlConn is LanSocketConnection) {
-      final remoteIp = controlConn.remoteAddress;
+      final remoteIp = controlConn.remoteAddress.replaceFirst('::ffff:', '');
       if (remoteIp.isNotEmpty && remoteIp != '127.0.0.1') {
         senderDevice = senderDevice.copyWith(
           ipAddresses: [remoteIp, ...senderDevice.ipAddresses.where((e) => e != remoteIp)],
@@ -1074,32 +1208,97 @@ class TransferManager {
     // Handle lightweight ping / pairing probe
     if (isPing) {
       AppLogger.info('Received pairing ping probe from ${senderDevice.name}');
-      final pongResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
-        'accepted': true,
-        'sessionId': sessionId,
-        'isPong': true,
-      });
-      await controlConn.sendData(pongResp.toBytes());
-      await controlConn.flush();
-      await controlConn.close();
+      try {
+        final pongResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
+          'accepted': true,
+          'sessionId': sessionId,
+          'isPong': true,
+        });
+        await controlConn.sendData(pongResp.toBytes());
+        await controlConn.flush();
+      } finally {
+        await controlConn.close();
+      }
       return;
     }
 
-    if (hsJson['isClipboard'] != true && hasActiveTransfer) {
+    // Isolate encrypted clipboard/text beams entirely in local variables so an
+    // incoming beam never clobbers an active file transfer's session state or key.
+    if (hsJson['isClipboard'] == true) {
+      try {
+        final senderPublicKeyBase64 = hsJson['publicKey'] as String?;
+        if (senderPublicKeyBase64 == null) {
+          throw SecurityException('Clipboard handshake missing sender encryption public key');
+        }
+        final myKeyPair = await EncryptionService.generateKeyPair();
+        final myPublicKeyBytes = await EncryptionService.getPublicKeyBytes(myKeyPair);
+        final clipSessionKey = await EncryptionService.deriveSessionKey(
+          myKeyPair: myKeyPair,
+          peerPublicKeyBytes: base64Decode(senderPublicKeyBase64),
+          sessionId: sessionId,
+        );
+        final hsResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
+          'accepted': true,
+          'sessionId': sessionId,
+          'publicKey': base64Encode(myPublicKeyBytes),
+        });
+        await controlConn.sendData(hsResp.toBytes());
+        await controlConn.flush();
+
+        final clipPacket = await _waitForPacket(
+          controlConn,
+          PacketType.clipboardText,
+          timeout: const Duration(seconds: 15),
+        );
+        final encryptedBase64 = clipPacket.asJson['encryptedText'] as String?;
+        if (encryptedBase64 == null || encryptedBase64.isEmpty) {
+          throw Exception('Empty encrypted clipboard payload');
+        }
+        final plainBytes = await EncryptionService.decryptPayload(
+          encryptedData: base64Decode(encryptedBase64),
+          secretKey: clipSessionKey,
+        );
+        final text = utf8.decode(plainBytes);
+        AppLogger.info('Received encrypted clipboard text (${text.length} chars) from ${senderDevice.name}');
+        onClipboardTextReceived?.call(senderDevice, text);
+
+        final ack = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
+          'accepted': true,
+          'sessionId': sessionId,
+        });
+        await controlConn.sendData(ack.toBytes());
+        await controlConn.flush();
+      } catch (e, st) {
+        AppLogger.error('Inbound clipboard beam failed from ${senderDevice.name}', e, st);
+      } finally {
+        try { await controlConn.close(); } catch (_) {}
+      }
+      return;
+    }
+
+    if (hasActiveTransfer) {
       AppLogger.warning(
         'Rejecting inbound file session $sessionId from ${senderDevice.name}: transfer already in progress',
       );
-      final busyResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
-        'accepted': false,
-        'sessionId': sessionId,
-        'reason': 'Device is busy with another transfer',
-      });
-      await controlConn.sendData(busyResp.toBytes());
-      await controlConn.flush();
+      try {
+        final busyResp = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
+          'accepted': false,
+          'sessionId': sessionId,
+          'reason': 'Device is busy with another transfer',
+        });
+        await controlConn.sendData(busyResp.toBytes());
+        await controlConn.flush();
+      } finally {
+        await controlConn.close();
+      }
       return;
     }
 
     _inboundTransferBusy = true;
+    _activeControlConn = controlConn;
+    // Promote this socket out of the idle standby map so a replacement standby
+    // connection from the peer can never close our active control channel.
+    _standbyPeerConnections.removeWhere((_, conn) => identical(conn, controlConn));
     try {
       final senderPublicKeyBase64 = hsJson['publicKey'] as String?;
       if (requireEncryption && senderPublicKeyBase64 == null) {
@@ -1134,40 +1333,7 @@ class TransferManager {
         'sessionId': sessionId,
         'publicKey': base64Encode(myPublicKeyBytes),
       });
-      await controlConn.sendData(hsResp.toBytes());
-      await controlConn.flush();
-
-      // Handle one-shot encrypted clipboard/text beam without disturbing file sessions
-      if (hsJson['isClipboard'] == true) {
-        if (sessionKey == null) {
-          throw SecurityException('Clipboard transfer missing session encryption key');
-        }
-        final clipPacket = await _waitForPacket(
-          controlConn,
-          PacketType.clipboardText,
-          timeout: const Duration(seconds: 15),
-        );
-        final encryptedBase64 = clipPacket.asJson['encryptedText'] as String?;
-        if (encryptedBase64 == null || encryptedBase64.isEmpty) {
-          throw Exception('Empty encrypted clipboard payload');
-        }
-        final plainBytes = await EncryptionService.decryptPayload(
-          encryptedData: base64Decode(encryptedBase64),
-          secretKey: sessionKey,
-        );
-        final text = utf8.decode(plainBytes);
-        AppLogger.info('Received encrypted clipboard text (${text.length} chars) from ${senderDevice.name}');
-        onClipboardTextReceived?.call(senderDevice, text);
-
-        final ack = ProtocolPacket.fromJson(PacketType.handshakeResponse, {
-          'accepted': true,
-          'sessionId': sessionId,
-        });
-        await controlConn.sendData(ack.toBytes());
-        await controlConn.flush();
-        await controlConn.close();
-        return;
-      }
+      await _sendControlPacket(controlConn, hsResp, flush: true);
 
       // Wait for Manifest Request
       AppLogger.info('Waiting for manifestRequest from ${senderDevice.name}...');
@@ -1239,6 +1405,9 @@ class TransferManager {
         isSender: false,
         manifest: manifest,
         connectionType: transport.type,
+        activeEndpoint: controlConn is LanSocketConnection
+            ? controlConn.remoteAddress.replaceFirst('::ffff:', '')
+            : '',
         status: TransferStatus.transferring,
         stage: TransferStage.streaming,
         startTime: DateTime.now(),
@@ -1253,6 +1422,8 @@ class TransferManager {
       }
       session.transferredBytes = totalResumed;
 
+      _isCancelled = false;
+      _isPaused = false;
       _activeSession = session;
       _startSpeedMonitoring(session, controlConn);
       _emitSession();
@@ -1262,14 +1433,22 @@ class TransferManager {
         'accepted': true,
         'resumeOffsets': _activeResumeOffsets,
       });
-      await controlConn.sendData(manifestResponsePacket.toBytes());
-      await controlConn.flush();
+      await _sendControlPacket(controlConn, manifestResponsePacket, flush: true);
       AppLogger.info('Sent accepted manifestResponse with resume offsets to ${senderDevice.name}');
 
       // Listen for Control Events
       await _listenControlEvents(session, controlConn);
+    } catch (e, st) {
+      AppLogger.error('Inbound handshake error for session $sessionId', e, st);
     } finally {
+      if (identical(_activeControlConn, controlConn)) {
+        _activeControlConn = null;
+      }
+      _activeSessionKey = null;
       _inboundTransferBusy = false;
+      try {
+        await controlConn.close();
+      } catch (_) {}
     }
   }
 
@@ -1337,9 +1516,12 @@ class TransferManager {
         ctrlChain = ctrlChain.then((_) async {
           if (packet.type == PacketType.fileComplete) {
             final fcJson = packet.asJson;
-            final fileId = fcJson['fileId'] as String;
+            final fileId = fcJson['fileId'] as String?;
+            final senderSha = fcJson['sha256'] as String?;
+            if (fileId == null) return;
 
             final receiver = _activeReceivers[fileId];
+            final resumeOff = _activeResumeOffsets[fileId] ?? 0;
             bool verified = false;
             if (receiver != null) {
               final allFilesStreamed = session.manifest.files.every(
@@ -1352,7 +1534,10 @@ class TransferManager {
               _emitSession();
 
               AppLogger.info('Finalizing and verifying integrity for $fileId...');
-              verified = await receiver.finalizeFile();
+              // Only trust sender's incremental SHA-256 on non-resumed sequential transfers.
+              verified = await receiver.finalizeFile(
+                sha256Override: resumeOff == 0 ? senderSha : null,
+              );
               session.fileStatuses[fileId] =
                   verified ? FileTransferStatus.completed : FileTransferStatus.failed;
               if (!allFilesStreamed && session.status == TransferStatus.transferring) {
@@ -1369,8 +1554,7 @@ class TransferManager {
             // must not throw out of the stream listener.
             if (controlConn.isConnected) {
               try {
-                await controlConn.sendData(vfPacket.toBytes());
-                await controlConn.flush();
+                await _sendControlPacket(controlConn, vfPacket, flush: true);
                 AppLogger.info('Sent fileVerified ($verified) for $fileId');
               } catch (e) {
                 AppLogger.warning('Could not send fileVerified for $fileId: $e');
@@ -1393,6 +1577,7 @@ class TransferManager {
             _emitSession();
           } else if (packet.type == PacketType.cancelTransfer) {
             _isCancelled = true;
+            _isPaused = false;
             session.status = TransferStatus.cancelled;
             session.stage = TransferStage.failed;
             session.errorMessage = 'PEER_CANCELLED';
@@ -1446,24 +1631,30 @@ class TransferManager {
   /// A `name.part` left over from an interrupted transfer is not renamed, so
   /// the resume offset still applies.
   String _buildDestinationPath(FileMetadata file, Set<String> reserved) {
+    final normalizedSaveDir = p.normalize(p.absolute(saveDirectory));
     final safeName = _sanitizeFileName(file.name);
 
     String base;
     if (file.relativePath.isNotEmpty) {
-      // Split by '/' and strip empty or unsafe parent traversal segments
+      // Normalize Windows backslashes before splitting and reject traversal segments
       final parts = file.relativePath
+          .replaceAll('\\', '/')
           .split('/')
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty && s != '..' && s != '.')
+          .map(_sanitizeFileName)
+          .where((s) => s.isNotEmpty && s != '..' && s != '.')
           .toList();
       if (parts.isNotEmpty) {
-        parts[parts.length - 1] = _sanitizeFileName(parts.last);
-        base = p.normalize(p.joinAll([saveDirectory, ...parts]));
+        final joined = p.normalize(p.joinAll([normalizedSaveDir, ...parts]));
+        base = p.isWithin(normalizedSaveDir, joined)
+            ? joined
+            : p.normalize(p.join(normalizedSaveDir, safeName));
       } else {
-        base = p.normalize(p.join(saveDirectory, safeName));
+        base = p.normalize(p.join(normalizedSaveDir, safeName));
       }
     } else {
-      base = p.normalize(p.join(saveDirectory, safeName));
+      base = p.normalize(p.join(normalizedSaveDir, safeName));
     }
 
     final dir = p.dirname(base);
@@ -1473,8 +1664,18 @@ class TransferManager {
     var candidate = base;
     var n = 1;
     while (reserved.contains(candidate) || File(candidate).existsSync()) {
-      candidate = p.join(dir, '$stem ($n)$ext');
+      candidate = p.normalize(p.join(dir, '$stem ($n)$ext'));
       n++;
+    }
+    if (!p.isWithin(normalizedSaveDir, candidate)) {
+      candidate = p.normalize(p.join(normalizedSaveDir, safeName));
+      n = 1;
+      while (reserved.contains(candidate) || File(candidate).existsSync()) {
+        candidate = p.normalize(
+          p.join(normalizedSaveDir, '${p.basenameWithoutExtension(safeName)} ($n)${p.extension(safeName)}'),
+        );
+        n++;
+      }
     }
     reserved.add(candidate);
     return candidate;
@@ -1544,10 +1745,14 @@ class TransferManager {
       _activeSession!.etaSeconds = eta;
 
       // A live transfer always moves bytes. If nothing moves for 30 seconds
-      // while we are still mid-transfer, the link is dead even though TCP has
-      // not reported it yet, so fail instead of spinning forever.
+      // while we are still mid-transfer (and not hashing a file), the link is
+      // dead even though TCP has not reported it yet, so fail instead of spinning.
       final s = _activeSession!;
-      if (s.status == TransferStatus.transferring && s.progress < 0.999) {
+      final isVerifying = s.stage == TransferStage.verifying ||
+          s.fileStatuses.values.any((st) => st == FileTransferStatus.verifying);
+      if (s.status == TransferStatus.transferring &&
+          s.progress < 0.999 &&
+          !isVerifying) {
         if (s.transferredBytes == _watchdogBytes) {
           _watchdogTicks++;
           if (_watchdogTicks >= 60) {
@@ -1558,23 +1763,70 @@ class TransferManager {
           _watchdogBytes = s.transferredBytes;
           _watchdogTicks = 0;
         }
+      } else if (isVerifying) {
+        _watchdogTicks = 0;
       }
 
       _emitSession();
 
       // If receiver, report progress back to sender so sender transfer screen mirrors exact progress
-      if (!_activeSession!.isSender && controlConn != null && controlConn.isConnected) {
-        try {
-          final progressPacket = ProtocolPacket.fromJson(PacketType.transferProgress, {
-            'transferredBytes': _activeSession!.transferredBytes,
-            'currentSpeed': speed,
-            'etaSeconds': eta,
-            'fileBytes': _activeSession!.fileBytesTransferred,
-          });
-          controlConn.sendData(progressPacket.toBytes());
-        } catch (_) {}
+      if (!s.isSender &&
+          s.status == TransferStatus.transferring &&
+          controlConn != null &&
+          controlConn.isConnected &&
+          !_progressSendInFlight) {
+        _progressSendInFlight = true;
+        final progressPacket = ProtocolPacket.fromJson(PacketType.transferProgress, {
+          'transferredBytes': s.transferredBytes,
+          'currentSpeed': speed,
+          'etaSeconds': eta,
+          'fileBytes': s.fileBytesTransferred,
+        });
+        unawaited(
+          _sendControlPacket(controlConn, progressPacket)
+              .catchError((_) {})
+              .whenComplete(() => _progressSendInFlight = false),
+        );
       }
     });
+  }
+
+  Future<void> _sendControlPacket(
+    TransportConnection conn,
+    ProtocolPacket packet, {
+    bool flush = false,
+  }) {
+    final bytes = packet.toBytes();
+    final future = _controlWriteChain.catchError((_) {}).then((_) async {
+      if (!conn.isConnected) return;
+      await conn.sendData(bytes);
+      if (flush && conn.isConnected) {
+        await conn.flush();
+      }
+    });
+    _controlWriteChain = future.catchError((_) {});
+    return future;
+  }
+
+  void _forceCloseConnections(
+    Iterable<TransportConnection> dataConnections,
+    TransportConnection? controlConn,
+  ) {
+    final connsToClose = List<TransportConnection>.from(dataConnections);
+    for (final dc in connsToClose) {
+      unawaited(
+        (dc is LanSocketConnection ? dc.close(force: true) : dc.close())
+            .catchError((_) {}),
+      );
+    }
+    if (controlConn != null && !connsToClose.contains(controlConn)) {
+      unawaited(
+        (controlConn is LanSocketConnection
+                ? controlConn.close(force: true)
+                : controlConn.close())
+            .catchError((_) {}),
+      );
+    }
   }
 
   /// Moves the running session into a terminal failed state exactly once.
@@ -1590,8 +1842,10 @@ class TransferManager {
     session.errorMessage = message;
     session.endTime = DateTime.now();
     _isCancelled = true;
+    _isPaused = false;
     _stopSpeedMonitoring();
     _emitSession();
+    _forceCloseConnections(_activeDataConnections, _activeControlConn);
     for (final r in _activeReceivers.values) {
       r.abort();
     }
@@ -1600,6 +1854,7 @@ class TransferManager {
   void _stopSpeedMonitoring() {
     _speedTimer?.cancel();
     _speedTimer = null;
+    _progressSendInFlight = false;
     _speedCalculator.reset();
   }
 
@@ -1609,10 +1864,11 @@ class TransferManager {
       _activeSession!.status = TransferStatus.paused;
       _emitSession();
     }
-    if (_activeControlConn != null && _activeControlConn!.isConnected) {
+    final ctrl = _activeControlConn;
+    if (ctrl != null && ctrl.isConnected) {
       try {
         final pkt = ProtocolPacket.fromJson(PacketType.pauseTransfer, {});
-        await _activeControlConn!.sendData(pkt.toBytes());
+        await _sendControlPacket(ctrl, pkt);
       } catch (_) {}
     }
   }
@@ -1623,16 +1879,18 @@ class TransferManager {
       _activeSession!.status = TransferStatus.transferring;
       _emitSession();
     }
-    if (_activeControlConn != null && _activeControlConn!.isConnected) {
+    final ctrl = _activeControlConn;
+    if (ctrl != null && ctrl.isConnected) {
       try {
         final pkt = ProtocolPacket.fromJson(PacketType.resumeTransfer, {});
-        await _activeControlConn!.sendData(pkt.toBytes());
+        await _sendControlPacket(ctrl, pkt);
       } catch (_) {}
     }
   }
 
   Future<void> cancelTransfer([String reason = 'Cancelled by user']) async {
     _isCancelled = true;
+    _isPaused = false;
     _stopSpeedMonitoring();
     if (_activeSession != null) {
       _activeSession!.status = TransferStatus.cancelled;
@@ -1640,17 +1898,17 @@ class TransferManager {
       _activeSession!.errorMessage = reason;
       _emitSession();
     }
-    if (_activeControlConn != null && _activeControlConn!.isConnected) {
+    final ctrl = _activeControlConn;
+    if (ctrl != null && ctrl.isConnected) {
       try {
         final pkt = ProtocolPacket.fromJson(PacketType.cancelTransfer, {'reason': reason});
-        await _activeControlConn!
-            .sendData(pkt.toBytes())
-            .timeout(const Duration(milliseconds: 400));
-        await _activeControlConn!
-            .flush()
-            .timeout(const Duration(milliseconds: 300));
+        await _sendControlPacket(ctrl, pkt, flush: true)
+            .timeout(const Duration(milliseconds: 500));
       } catch (_) {}
     }
+    // Force-close active data sockets immediately so blocked sendData/flush
+    // calls unblock right away instead of stalling until kernel buffers drain.
+    _forceCloseConnections(_activeDataConnections, _activeControlConn);
   }
 
   void _emitSession() {
@@ -1703,26 +1961,43 @@ class TransferManager {
 
   Future<void> _handleSpeedTestInbound(TransportConnection connection, ProtocolPacket packet) async {
     final json = packet.asJson;
-    final durationSeconds = json['durationSeconds'] as int? ?? 10;
+    final rawDuration = (json['durationSeconds'] as num?)?.toInt() ?? 10;
+    final durationSeconds = rawDuration.clamp(1, 60);
     AppLogger.info('Accepted inbound link speed test for ${durationSeconds}s from ${connection.id}');
 
     int totalBytes = 0;
     final sw = Stopwatch()..start();
     final completer = Completer<void>();
+    Timer? timeoutTimer;
+    StreamSubscription<Uint8List>? sub;
 
-    final sub = connection.incomingStream.listen((data) {
-      totalBytes += data.length;
-    }, onDone: () {
-      if (!completer.isCompleted) completer.complete();
-    });
+    try {
+      sub = connection.incomingStream.listen(
+        (data) {
+          totalBytes += data.length;
+        },
+        onError: (err) {
+          AppLogger.warning('Inbound link speed test error on ${connection.id}: $err');
+          if (!completer.isCompleted) completer.complete();
+        },
+        onDone: () {
+          if (!completer.isCompleted) completer.complete();
+        },
+      );
 
-    Timer(Duration(seconds: durationSeconds + 3), () {
-      if (!completer.isCompleted) completer.complete();
-    });
+      timeoutTimer = Timer(Duration(seconds: durationSeconds + 3), () {
+        if (!completer.isCompleted) completer.complete();
+      });
 
-    await completer.future;
-    sw.stop();
-    await sub.cancel();
+      await completer.future;
+    } finally {
+      timeoutTimer?.cancel();
+      sw.stop();
+      await sub?.cancel();
+      try {
+        await connection.close();
+      } catch (_) {}
+    }
 
     final elapsedSec = sw.elapsedMilliseconds / 1000.0;
     final speedMbSec = (totalBytes / (1024 * 1024)) / (elapsedSec > 0 ? elapsedSec : 1.0);
@@ -1757,6 +2032,30 @@ class TransferManager {
     }
   }
 
+  /// Force-closes standby sockets bound to ephemeral Wi-Fi Direct / Hotspot
+  /// subnets before tearing down the interface so no abort errors occur.
+  void closeDirectStandbyConnections() {
+    final toRemove = <String>[];
+    _standbyPeerConnections.forEach((peerId, conn) {
+      if (conn is LanSocketConnection) {
+        final ip = conn.remoteAddress.replaceFirst('::ffff:', '');
+        if (ip.startsWith('192.168.49.') ||
+            ip.startsWith('192.168.43.') ||
+            ip.startsWith('192.168.137.')) {
+          toRemove.add(peerId);
+        }
+      }
+    });
+    for (final id in toRemove) {
+      final conn = _standbyPeerConnections.remove(id);
+      if (conn is LanSocketConnection) {
+        unawaited(conn.close(force: true).catchError((_) {}));
+      } else {
+        conn?.close();
+      }
+    }
+  }
+
   /// Sends a two-way paired room request with [code] to [targetDevice].
   /// Returns the receiver's [DeviceInfo] if accepted, or `null` if rejected/cancelled.
   Future<DeviceInfo?> requestPairRoom({
@@ -1765,16 +2064,28 @@ class TransferManager {
     String? localIp,
     void Function(VoidCallback cancel)? onCancelHandle,
   }) async {
-    final conn = await transport.connect(targetDevice: targetDevice);
     bool cancelled = false;
+    TransportConnection? conn;
     onCancelHandle?.call(() {
       cancelled = true;
-      try {
-        conn.close();
-      } catch (_) {}
+      final activeConn = conn;
+      if (activeConn != null) {
+        unawaited(
+          (activeConn is LanSocketConnection
+                  ? activeConn.close(force: true)
+                  : activeConn.close())
+              .catchError((_) {}),
+        );
+      }
     });
 
     try {
+      conn = await transport.connect(targetDevice: targetDevice);
+      if (cancelled) {
+        await conn.close();
+        return null;
+      }
+
       final advertisedIps = <String>[
         if (localIp != null && localIp.isNotEmpty) localIp,
         ...myDevice.ipAddresses.where((ip) => ip != localIp),
@@ -1800,7 +2111,7 @@ class TransferManager {
       if (respDeviceJson != null) {
         var peer = DeviceInfo.fromJson(respDeviceJson);
         if (conn is LanSocketConnection) {
-          final remoteIp = conn.remoteAddress;
+          final remoteIp = conn.remoteAddress.replaceFirst('::ffff:', '');
           if (remoteIp.isNotEmpty && remoteIp != '127.0.0.1') {
             peer = peer.copyWith(
               ipAddresses: [remoteIp, ...peer.ipAddresses.where((e) => e != remoteIp)],
@@ -1815,7 +2126,7 @@ class TransferManager {
       return null;
     } finally {
       try {
-        await conn.close();
+        await conn?.close();
       } catch (_) {}
     }
   }
@@ -1852,8 +2163,9 @@ class TransferManager {
       }
       var requester = DeviceInfo.fromJson(deviceJson);
       final explicitLocalIp = json['localIp']?.toString();
-      final socketRemoteIp =
-          connection is LanSocketConnection ? connection.remoteAddress : null;
+      final socketRemoteIp = connection is LanSocketConnection
+          ? connection.remoteAddress.replaceFirst('::ffff:', '')
+          : null;
       final preferredIp = (explicitLocalIp != null && explicitLocalIp.isNotEmpty)
           ? explicitLocalIp
           : socketRemoteIp;

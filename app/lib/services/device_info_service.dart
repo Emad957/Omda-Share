@@ -13,6 +13,7 @@ class DeviceInfoService {
 
   final DeviceInfoPlugin _plugin = DeviceInfoPlugin();
   DeviceInfo? _cachedDeviceInfo;
+  String? _systemName;
 
   /// Loads or generates a persistent device ID and device name
   Future<DeviceInfo> getLocalDeviceInfo({int port = AppConstants.defaultTransferPort}) async {
@@ -58,7 +59,9 @@ class DeviceInfoService {
         os = 'linux';
         deviceType = DeviceType.desktop;
         final linuxInfo = await _plugin.linuxInfo;
-        systemName = linuxInfo.name;
+        systemName = Platform.localHostname.isNotEmpty
+            ? Platform.localHostname
+            : linuxInfo.name;
       } else if (Platform.isIOS) {
         os = 'ios';
         deviceType = DeviceType.phone;
@@ -69,7 +72,10 @@ class DeviceInfoService {
       AppLogger.warning('Failed to query native device info: $e');
     }
 
-    final name = (customName != null && customName.isNotEmpty) ? customName : systemName;
+    _systemName = systemName;
+    final name = (customName != null && customName.trim().isNotEmpty)
+        ? customName.trim()
+        : systemName;
     final ips = await NetworkInterfaceHelper.getLocalIPv4Addresses();
 
     _cachedDeviceInfo = DeviceInfo(
@@ -86,12 +92,23 @@ class DeviceInfoService {
     return _cachedDeviceInfo!;
   }
 
-  /// Updates custom device name
+  /// Updates custom device name; clears it and restores the system name when blank.
   Future<void> updateCustomName(String name) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefKeyDeviceName, name);
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      await prefs.remove(_prefKeyDeviceName);
+      if (_cachedDeviceInfo != null) {
+        final fallbackName =
+            (_systemName != null && _systemName!.isNotEmpty) ? _systemName! : 'OmdaDevice';
+        _cachedDeviceInfo = _cachedDeviceInfo!.copyWith(name: fallbackName);
+      }
+      return;
+    }
+
+    await prefs.setString(_prefKeyDeviceName, trimmed);
     if (_cachedDeviceInfo != null) {
-      _cachedDeviceInfo = _cachedDeviceInfo!.copyWith(name: name);
+      _cachedDeviceInfo = _cachedDeviceInfo!.copyWith(name: trimmed);
     }
   }
 }

@@ -56,6 +56,11 @@ class LanDiscoveryService implements DiscoveryService {
       // Periodically clean up stale peers
       _cleanupTimer = Timer.periodic(const Duration(seconds: 2), (_) => _cleanupStalePeers());
     } catch (e, st) {
+      _isDiscovering = false;
+      _cleanupTimer?.cancel();
+      _cleanupTimer = null;
+      _receiverSocket?.close();
+      _receiverSocket = null;
       AppLogger.error('Failed to bind UDP discovery receiver socket', e, st);
     }
   }
@@ -167,6 +172,10 @@ class LanDiscoveryService implements DiscoveryService {
       }
       _emitDevices();
     }
+
+    _lastReplyAt.removeWhere(
+      (_, ts) => now.difference(ts) > const Duration(minutes: 2),
+    );
   }
 
   void _emitDevices() {
@@ -214,6 +223,11 @@ class LanDiscoveryService implements DiscoveryService {
         (_) => _broadcastBeacon(),
       );
     } catch (e, st) {
+      _isAdvertising = false;
+      _beaconTimer?.cancel();
+      _beaconTimer = null;
+      _senderSocket?.close();
+      _senderSocket = null;
       AppLogger.error('Failed to start LAN beacon advertiser', e, st);
     }
   }
@@ -258,6 +272,8 @@ class LanDiscoveryService implements DiscoveryService {
   Future<void> probeIp(String targetIp, [int targetPort = AppConstants.defaultDiscoveryPort]) async {
     if (_myDevice == null) return;
 
+    final ownsSocket = _senderSocket == null;
+    RawDatagramSocket? socket;
     try {
       final myIps = await NetworkInterfaceHelper.getLocalIPv4Addresses();
       final device = _myDevice!.copyWith(
@@ -267,18 +283,27 @@ class LanDiscoveryService implements DiscoveryService {
       final payload = '${AppConstants.broadcastMagic} ${jsonEncode(device.toJson())}';
       final bytes = utf8.encode(payload);
 
-      final socket = _senderSocket ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket = _senderSocket ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       socket.send(bytes, InternetAddress(targetIp), targetPort);
       AppLogger.info('Sent unicast discovery probe to $targetIp:$targetPort');
     } catch (e) {
       AppLogger.warning('Failed to probe $targetIp: $e');
+    } finally {
+      if (ownsSocket) {
+        socket?.close();
+      }
     }
   }
 
-  void _sendUnicastBeacon(InternetAddress targetAddress, int targetPort) {
+  Future<void> _sendUnicastBeacon(InternetAddress targetAddress, int targetPort) async {
     if (_senderSocket == null || _myDevice == null) return;
     try {
-      final payload = '${AppConstants.broadcastMagic} ${jsonEncode(_myDevice!.toJson())}';
+      final myIps = await NetworkInterfaceHelper.getLocalIPv4Addresses();
+      final device = _myDevice!.copyWith(
+        ipAddresses: myIps,
+        lastSeen: DateTime.now(),
+      );
+      final payload = '${AppConstants.broadcastMagic} ${jsonEncode(device.toJson())}';
       final bytes = utf8.encode(payload);
       _senderSocket?.send(bytes, targetAddress, targetPort);
     } catch (_) {}
@@ -295,7 +320,7 @@ class LanDiscoveryService implements DiscoveryService {
       return;
     }
     _lastReplyAt[key] = now;
-    _sendUnicastBeacon(address, port);
+    unawaited(_sendUnicastBeacon(address, port));
   }
 
   @override
@@ -313,11 +338,13 @@ class LanDiscoveryService implements DiscoveryService {
     ReverseConnectSignal signal, {
     List<String>? targetIps,
   }) async {
+    final ownsSocket = _senderSocket == null;
+    RawDatagramSocket? socket;
     try {
       final payload = '${AppConstants.reverseConnectMagic} ${jsonEncode(signal.toJson())}';
       final bytes = utf8.encode(payload);
 
-      final socket = _senderSocket ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket = _senderSocket ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       try {
         socket.broadcastEnabled = true;
       } catch (_) {}
@@ -352,6 +379,10 @@ class LanDiscoveryService implements DiscoveryService {
       AppLogger.info('Broadcasted ReverseConnectSignal burst for session ${signal.sessionId} to target ${signal.targetDeviceId}');
     } catch (e, st) {
       AppLogger.error('Failed to send reverse connect signal', e, st);
+    } finally {
+      if (ownsSocket) {
+        socket?.close();
+      }
     }
   }
 

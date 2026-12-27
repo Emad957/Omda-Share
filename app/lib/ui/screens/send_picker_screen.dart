@@ -60,13 +60,17 @@ class _SendPickerScreenState extends State<SendPickerScreen>
   List<DiscoveredMediaItem>? _documents;
   List<DiscoveredContactItem>? _contacts;
   bool _contactsPermissionDenied = false;
+  bool _contactsPermanentlyDenied = false;
 
   // Progressive pagination + collapsible section state for Photos & Videos
   int _photosDisplayLimit = 180;
   int _videosDisplayLimit = 180;
+  double _lastPhotoLoadMaxExtent = -1;
+  double _lastVideoLoadMaxExtent = -1;
   final Set<String> _collapsedPhotoGroups = {};
   final Set<String> _collapsedVideoGroups = {};
   final Map<String, Future<Uint8List?>> _videoThumbFutures = {};
+  final Map<String, Future<Uint8List?>> _appIconFutures = {};
   final Map<String, FileMetadata> _contactVcardCache = {};
 
   // Cached grouping to keep selection taps instant even with 10,000+ items
@@ -89,8 +93,10 @@ class _SendPickerScreenState extends State<SendPickerScreen>
   final List<String> _folderPathHistory = [];
   List<DiscoveredFolderEntry>? _currentFolderContents;
   bool _loadingFolder = false;
+  int _folderLoadSeq = 0;
 
-  bool _isLoading = false;
+  final Set<PickerTab> _loadingTabs = {};
+  bool get _isActiveTabLoading => _loadingTabs.contains(_activeTab);
   bool _isBatchSelecting = false;
   bool _isDraggingOver = false;
   bool _isAddingDrop = false;
@@ -135,69 +141,115 @@ class _SendPickerScreenState extends State<SendPickerScreen>
   }
 
   Future<void> _loadActiveTabData() async {
-    switch (_activeTab) {
+    final tab = _activeTab;
+    if (_loadingTabs.contains(tab)) return;
+
+    switch (tab) {
       case PickerTab.photos:
-        if (_photos == null) {
-          setState(() => _isLoading = true);
+        if (_photos != null) return;
+        setState(() => _loadingTabs.add(tab));
+        try {
           final items = await MediaDiscoveryService.fetchMediaItems('photos');
-          if (mounted) setState(() { _photos = items; _isLoading = false; });
+          if (!mounted) return;
+          setState(() => _photos = items);
+        } catch (_) {
+        } finally {
+          if (mounted) setState(() => _loadingTabs.remove(tab));
         }
         break;
       case PickerTab.videos:
-        if (_videos == null) {
-          setState(() => _isLoading = true);
+        if (_videos != null) return;
+        setState(() => _loadingTabs.add(tab));
+        try {
           final items = await MediaDiscoveryService.fetchMediaItems('videos');
-          if (mounted) setState(() { _videos = items; _isLoading = false; });
+          if (!mounted) return;
+          setState(() => _videos = items);
+        } catch (_) {
+        } finally {
+          if (mounted) setState(() => _loadingTabs.remove(tab));
         }
         break;
       case PickerTab.apps:
-        if (_apps == null) {
-          setState(() => _isLoading = true);
-          final items = await MediaDiscoveryService.fetchInstalledApps();
-          if (mounted) setState(() { _apps = items; _isLoading = false; });
-        }
-        if (_appsSubFilter == 'apks' && _documents == null) {
-          setState(() => _isLoading = true);
-          final docs = await MediaDiscoveryService.fetchMediaItems('documents');
-          if (mounted) setState(() { _documents = docs; _isLoading = false; });
+        final needApps = _apps == null;
+        final needApks = _appsSubFilter == 'apks' && _documents == null;
+        if (!needApps && !needApks) return;
+        setState(() => _loadingTabs.add(tab));
+        try {
+          if (needApps) {
+            final items = await MediaDiscoveryService.fetchInstalledApps();
+            if (!mounted) return;
+            setState(() => _apps = items);
+          }
+          if (needApks) {
+            final docs = await MediaDiscoveryService.fetchMediaItems('documents');
+            if (!mounted) return;
+            setState(() => _documents = docs);
+          }
+        } catch (_) {
+        } finally {
+          if (mounted) setState(() => _loadingTabs.remove(tab));
         }
         break;
       case PickerTab.music:
-        if (_music == null) {
-          setState(() => _isLoading = true);
+        if (_music != null) return;
+        setState(() => _loadingTabs.add(tab));
+        try {
           final items = await MediaDiscoveryService.fetchMediaItems('audio');
-          if (mounted) setState(() { _music = items; _isLoading = false; });
+          if (!mounted) return;
+          setState(() => _music = items);
+        } catch (_) {
+        } finally {
+          if (mounted) setState(() => _loadingTabs.remove(tab));
         }
         break;
       case PickerTab.files:
         if (_filesSubFilter == 'documents' && _documents == null) {
-          setState(() => _isLoading = true);
-          final items = await MediaDiscoveryService.fetchMediaItems('documents');
-          if (mounted) setState(() { _documents = items; _isLoading = false; });
+          setState(() => _loadingTabs.add(tab));
+          try {
+            final items = await MediaDiscoveryService.fetchMediaItems('documents');
+            if (!mounted) return;
+            setState(() => _documents = items);
+          } catch (_) {
+          } finally {
+            if (mounted) setState(() => _loadingTabs.remove(tab));
+          }
         } else if (_filesSubFilter == 'folders' && _currentFolderContents == null) {
-          _loadFolderContents(_currentFolderPath);
+          await _loadFolderContents(_currentFolderPath);
         }
         break;
       case PickerTab.contacts:
-        if (_contacts == null) {
-          setState(() => _isLoading = true);
+        if (_contacts != null) return;
+        setState(() => _loadingTabs.add(tab));
+        try {
           _contactsPermissionDenied = false;
+          _contactsPermanentlyDenied = false;
           final items = await MediaDiscoveryService.fetchContacts();
-          if (mounted) setState(() { _contacts = items; _isLoading = false; });
+          if (!mounted) return;
+          setState(() => _contacts = items);
+        } catch (_) {
+        } finally {
+          if (mounted) setState(() => _loadingTabs.remove(tab));
         }
         break;
     }
   }
 
   Future<void> _loadFolderContents([String? path]) async {
+    final seq = ++_folderLoadSeq;
     setState(() => _loadingFolder = true);
-    final entries = await MediaDiscoveryService.fetchFolderContents(path);
-    if (!mounted) return;
-    setState(() {
-      _currentFolderPath = path;
-      _currentFolderContents = entries;
-      _loadingFolder = false;
-    });
+    try {
+      final entries = await MediaDiscoveryService.fetchFolderContents(path);
+      if (!mounted || seq != _folderLoadSeq) return;
+      setState(() {
+        _currentFolderPath = path;
+        _currentFolderContents = entries;
+      });
+    } catch (_) {
+    } finally {
+      if (mounted && seq == _folderLoadSeq) {
+        setState(() => _loadingFolder = false);
+      }
+    }
   }
 
   void _navigateToFolder(String path) {
@@ -300,45 +352,57 @@ class _SendPickerScreenState extends State<SendPickerScreen>
           );
         }
 
-        return Scaffold(
-          backgroundColor: isDark ? AppTheme.darkBackground : Colors.white,
-          appBar: _buildAppBar(strings, isDark, selectedCount),
-          body: Column(
-            children: [
-              // ── Tab Bar (FILES | VIDEOS | APPS | PHOTOS | MUSIC) ──
-              _buildCategoryTabBar(strings, isDark),
+        final inSubfolder = _activeTab == PickerTab.files &&
+            _filesSubFilter == 'folders' &&
+            _currentFolderPath != null;
 
-              // ── Sub-Filters Row (Recent | Folders | Installed...) ──
-              _buildSubFiltersRow(strings, isDark),
+        return PopScope(
+          canPop: !inSubfolder,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && inSubfolder) {
+              _navigateFolderUp();
+            }
+          },
+          child: Scaffold(
+            backgroundColor: isDark ? AppTheme.darkBackground : Colors.white,
+            appBar: _buildAppBar(strings, isDark, selectedCount),
+            body: Column(
+              children: [
+                // ── Tab Bar (FILES | VIDEOS | APPS | PHOTOS | MUSIC) ──
+                _buildCategoryTabBar(strings, isDark),
 
-              // ── Tab Content Area ────────────────────────────────
-              Expanded(
-                child: _isLoading
-                    ? const Center(
-                        child: CircularProgressIndicator(
-                          strokeWidth: 3,
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            AppTheme.primaryColor,
+                // ── Sub-Filters Row (Recent | Folders | Installed...) ──
+                _buildSubFiltersRow(strings, isDark),
+
+                // ── Tab Content Area ────────────────────────────────
+                Expanded(
+                  child: _isActiveTabLoading
+                      ? const Center(
+                          child: CircularProgressIndicator(
+                            strokeWidth: 3,
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              AppTheme.primaryColor,
+                            ),
                           ),
+                        )
+                      : TabBarView(
+                          controller: _tabController,
+                          physics: const NeverScrollableScrollPhysics(), // Scroll inside tab
+                          children: [
+                            _buildFilesTab(strings, isDark),
+                            _buildVideosTab(strings, isDark),
+                            _buildAppsTab(strings, isDark),
+                            _buildPhotosTab(strings, isDark),
+                            _buildMusicTab(strings, isDark),
+                            _buildContactsTab(strings, isDark),
+                          ],
                         ),
-                      )
-                    : TabBarView(
-                        controller: _tabController,
-                        physics: const NeverScrollableScrollPhysics(), // Scroll inside tab
-                        children: [
-                          _buildFilesTab(strings, isDark),
-                          _buildVideosTab(strings, isDark),
-                          _buildAppsTab(strings, isDark),
-                          _buildPhotosTab(strings, isDark),
-                          _buildMusicTab(strings, isDark),
-                          _buildContactsTab(strings, isDark),
-                        ],
-                      ),
-              ),
+                ),
 
-              // ── Bottom Next / Send Bar ──────────────────────────
-              _buildBottomBar(strings, isDark, selectedCount, totalBytes),
-            ],
+                // ── Bottom Next / Send Bar ──────────────────────────
+                _buildBottomBar(strings, isDark, selectedCount, totalBytes),
+              ],
+            ),
           ),
         );
       },
@@ -404,7 +468,15 @@ class _SendPickerScreenState extends State<SendPickerScreen>
           size: 20,
           color: isDark ? Colors.white : AppTheme.textLight,
         ),
-        onPressed: () => Navigator.pop(context),
+        onPressed: () {
+          if (_activeTab == PickerTab.files &&
+              _filesSubFilter == 'folders' &&
+              _currentFolderPath != null) {
+            _navigateFolderUp();
+          } else {
+            Navigator.pop(context);
+          }
+        },
       ),
       title: Text(
         widget.isAddMoreMode
@@ -721,11 +793,22 @@ class _SendPickerScreenState extends State<SendPickerScreen>
     return list.where((e) => e.name.toLowerCase().contains(_searchQuery)).toList();
   }
 
-  bool _isContactSelected(DiscoveredContactItem contact) {
+  FileMetadata? _selectedMetaForContact(DiscoveredContactItem contact) {
     final cachedMeta = _contactVcardCache[contact.id];
-    return cachedMeta != null &&
+    if (cachedMeta != null &&
         cachedMeta.localAbsolutePath != null &&
-        widget.controller.isPathSelected(cachedMeta.localAbsolutePath!);
+        widget.controller.isPathSelected(cachedMeta.localAbsolutePath!)) {
+      return cachedMeta;
+    }
+    final prefix = 'contact_${contact.id}_';
+    for (final f in widget.controller.selectedFiles) {
+      if (f.id.startsWith(prefix)) return f;
+    }
+    return null;
+  }
+
+  bool _isContactSelected(DiscoveredContactItem contact) {
+    return _selectedMetaForContact(contact) != null;
   }
 
   void _toggleSelectAllMedia(List<DiscoveredMediaItem> items, bool allSelected) {
@@ -744,7 +827,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
     if (contacts.isEmpty || _isBatchSelecting) return;
     if (allSelected) {
       final paths = contacts
-          .map((c) => _contactVcardCache[c.id]?.localAbsolutePath)
+          .map((c) => _selectedMetaForContact(c)?.localAbsolutePath)
           .whereType<String>()
           .toList();
       widget.controller.removeFilesByPath(paths);
@@ -756,16 +839,13 @@ class _SendPickerScreenState extends State<SendPickerScreen>
       final List<FileMetadata> metas = [];
       for (int i = 0; i < contacts.length; i++) {
         final contact = contacts[i];
-        final meta = _contactVcardCache.putIfAbsent(
-          contact.id,
-          () => contact.toVcfFileMetadata(),
-        );
-        metas.add(meta);
-        // Yield briefly every 40 contacts so large address books keep UI responsive.
-        if (i % 40 == 39) {
-          await Future<void>.delayed(Duration.zero);
-          if (!mounted) return;
+        var meta = _contactVcardCache[contact.id];
+        if (meta == null) {
+          meta = await contact.toVcfFileMetadataAsync();
+          _contactVcardCache[contact.id] = meta;
         }
+        metas.add(meta);
+        if (!mounted) return;
       }
       widget.controller.addFiles(metas);
     } finally {
@@ -776,7 +856,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
   }
 
   ({bool allSelected, VoidCallback onToggle})? _getActiveTabSelectionState() {
-    if (_isLoading) return null;
+    if (_isActiveTabLoading) return null;
 
     switch (_activeTab) {
       case PickerTab.photos:
@@ -1208,9 +1288,17 @@ class _SendPickerScreenState extends State<SendPickerScreen>
 
     return NotificationListener<ScrollNotification>(
       onNotification: (notification) {
-        if (hasMore &&
-            notification.metrics.pixels >=
-                notification.metrics.maxScrollExtent - 600) {
+        if (!hasMore || notification is! ScrollUpdateNotification) return false;
+        final maxExtent = notification.metrics.maxScrollExtent;
+        final lastExtent =
+            isVideo ? _lastVideoLoadMaxExtent : _lastPhotoLoadMaxExtent;
+        if (maxExtent > lastExtent &&
+            notification.metrics.pixels >= maxExtent - 600) {
+          if (isVideo) {
+            _lastVideoLoadMaxExtent = maxExtent;
+          } else {
+            _lastPhotoLoadMaxExtent = maxExtent;
+          }
           onLoadMore();
         }
         return false;
@@ -1420,9 +1508,10 @@ class _SendPickerScreenState extends State<SendPickerScreen>
     required AppStrings strings,
     required bool isDark,
   }) {
-    if (apps.isEmpty) return [];
+    final validApps = apps.where((a) => a.apkPath.isNotEmpty).toList();
+    if (validApps.isEmpty) return [];
 
-    final allSelected = apps.every(
+    final allSelected = validApps.every(
       (app) => widget.controller.isPathSelected(app.apkPath),
     );
 
@@ -1440,7 +1529,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
               const SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  '$title (${apps.length})',
+                  '$title (${validApps.length})',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -1458,11 +1547,11 @@ class _SendPickerScreenState extends State<SendPickerScreen>
                 onTap: () {
                   if (allSelected) {
                     widget.controller.removeFilesByPath(
-                      apps.map((e) => e.apkPath).toList(),
+                      validApps.map((e) => e.apkPath).toList(),
                     );
                   } else {
                     widget.controller.addFiles(
-                      apps.map((e) => e.toFileMetadata()).toList(),
+                      validApps.map((e) => e.toFileMetadata()).toList(),
                     );
                   }
                 },
@@ -1478,12 +1567,16 @@ class _SendPickerScreenState extends State<SendPickerScreen>
             crossAxisCount: 4,
             crossAxisSpacing: 10,
             mainAxisSpacing: 14,
-            childAspectRatio: 0.72,
+            mainAxisExtent: 112,
           ),
           delegate: SliverChildBuilderDelegate(
             (context, index) {
-              final app = apps[index];
+              final app = validApps[index];
               final selected = widget.controller.isPathSelected(app.apkPath);
+              final iconFuture = _appIconFutures.putIfAbsent(
+                app.packageName,
+                () => MediaDiscoveryService.fetchAppIcon(app.packageName),
+              );
 
               return GestureDetector(
                 onTap: () => widget.controller.toggleFile(app.toFileMetadata()),
@@ -1493,7 +1586,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
                       children: [
                         // App Icon
                         FutureBuilder<Uint8List?>(
-                          future: MediaDiscoveryService.fetchAppIcon(app.packageName),
+                          future: iconFuture,
                           builder: (context, snapshot) {
                             if (snapshot.hasData && snapshot.data != null) {
                               return ClipRRect(
@@ -1503,6 +1596,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
                                   width: 58,
                                   height: 58,
                                   fit: BoxFit.cover,
+                                  gaplessPlayback: true,
                                 ),
                               );
                             }
@@ -1561,6 +1655,8 @@ class _SendPickerScreenState extends State<SendPickerScreen>
                     const SizedBox(height: 2),
                     Text(
                       app.formattedSize,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 10.5,
                         color: isDark ? AppTheme.darkMuted : const Color(0xFF888888),
@@ -1570,7 +1666,7 @@ class _SendPickerScreenState extends State<SendPickerScreen>
                 ),
               );
             },
-            childCount: apps.length,
+            childCount: validApps.length,
           ),
         ),
       ),
@@ -1649,14 +1745,19 @@ class _SendPickerScreenState extends State<SendPickerScreen>
               ),
               const SizedBox(height: 16),
               ElevatedButton(
-                onPressed: () {
+                onPressed: () async {
                   setState(() {
                     _contacts = null;
                     _contactsPermissionDenied = false;
+                    _contactsPermanentlyDenied = false;
                   });
-                  _loadActiveTabData();
+                  await _loadActiveTabData();
                 },
-                child: Text(strings.grantAccess),
+                child: Text(
+                  _contactsPermanentlyDenied
+                      ? strings.openBtn
+                      : strings.grantAccess,
+                ),
               ),
             ],
           ),
@@ -1699,11 +1800,18 @@ class _SendPickerScreenState extends State<SendPickerScreen>
             ),
           ),
           trailing: _buildSelectCircle(selected),
-          onTap: () {
-            final meta = _contactVcardCache.putIfAbsent(
-              contact.id,
-              () => contact.toVcfFileMetadata(),
-            );
+          onTap: () async {
+            final existingMeta = _selectedMetaForContact(contact);
+            if (existingMeta != null) {
+              widget.controller.toggleFile(existingMeta);
+              return;
+            }
+            var meta = _contactVcardCache[contact.id];
+            if (meta == null) {
+              meta = await contact.toVcfFileMetadataAsync();
+              _contactVcardCache[contact.id] = meta;
+            }
+            if (!mounted) return;
             widget.controller.toggleFile(meta);
           },
         );
@@ -1794,6 +1902,8 @@ class _SendPickerScreenState extends State<SendPickerScreen>
             child: Center(
               child: Text(
                 _getDocumentExtension(item.name),
+                maxLines: 1,
+                overflow: TextOverflow.clip,
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w800,

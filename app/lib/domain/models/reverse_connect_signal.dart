@@ -27,12 +27,24 @@ class ReverseConnectSignal {
     'isPing': isPing,
   };
 
-  factory ReverseConnectSignal.fromJson(Map<String, dynamic> json) => ReverseConnectSignal(
-    targetDeviceId: json['targetDeviceId'] as String? ?? '',
-    sessionId: json['sessionId'] as String? ?? '',
-    senderDevice: DeviceInfo.fromJson(json['senderDevice'] as Map<String, dynamic>),
-    senderIps: (json['senderIps'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
-    senderPort: json['senderPort'] as int? ?? AppConstants.defaultTransferPort,
-    isPing: json['isPing'] as bool? ?? false,
-  );
+  factory ReverseConnectSignal.fromJson(Map<String, dynamic> json) {
+    final rawSender = json['senderDevice'];
+    if (rawSender is! Map<String, dynamic>) {
+      throw const FormatException(
+        'Invalid ReverseConnectSignal: senderDevice must be a JSON object',
+      );
+    }
+    final rawPort = (json['senderPort'] as num?)?.toInt();
+    final port = (rawPort != null && rawPort >= 1 && rawPort <= 65535)
+        ? rawPort
+        : AppConstants.defaultTransferPort;
+    return ReverseConnectSignal(
+      targetDeviceId: json['targetDeviceId'] as String? ?? '',
+      sessionId: json['sessionId'] as String? ?? '',
+      senderDevice: DeviceInfo.fromJson(rawSender),
+      senderIps: (json['senderIps'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
+      senderPort: port,
+      isPing: json['isPing'] as bool? ?? false,
+    );
+  }
 }

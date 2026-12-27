@@ -1,3 +1,6 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+
 enum DeviceType {
   phone,
   tablet,
@@ -83,17 +86,32 @@ class DeviceInfo {
   }
 
   factory DeviceInfo.fromJson(Map<String, dynamic> json) {
+    final rawPort = (json['port'] as num?)?.toInt() ?? 53318;
+    final port = (rawPort >= 1 && rawPort <= 65535) ? rawPort : 53318;
+    final rawIps = json['ipAddresses'];
+    final ipAddresses = rawIps is List
+        ? rawIps.map((e) => e.toString()).toList()
+        : <String>[];
+
     return DeviceInfo(
-      id: json['id'] as String? ?? 'unknown',
-      name: json['name'] as String? ?? 'Device',
-      deviceType: DeviceType.fromString(json['deviceType'] as String? ?? 'unknown'),
-      ipAddresses: (json['ipAddresses'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
-      port: json['port'] as int? ?? 53318,
-      os: json['os'] as String? ?? PlatformUtils.currentOsString,
-      protocolVersion: json['protocolVersion'] as int? ?? 1,
-      supports5Ghz: json['supports5Ghz'] as bool? ?? false,
-      wifiBand: json['wifiBand'] as String? ?? 'unknown',
-      lastSeen: json['lastSeen'] != null ? DateTime.tryParse(json['lastSeen'] as String) ?? DateTime.now() : DateTime.now(),
+      id: json['id'] is String ? json['id'] as String : 'unknown',
+      name: json['name'] is String ? json['name'] as String : 'Device',
+      deviceType: DeviceType.fromString(
+        json['deviceType'] is String ? json['deviceType'] as String : 'unknown',
+      ),
+      ipAddresses: ipAddresses,
+      port: port,
+      os: json['os'] is String
+          ? json['os'] as String
+          : PlatformUtils.currentOsString,
+      protocolVersion: (json['protocolVersion'] as num?)?.toInt() ?? 1,
+      supports5Ghz:
+          json['supports5Ghz'] is bool ? json['supports5Ghz'] as bool : false,
+      wifiBand:
+          json['wifiBand'] is String ? json['wifiBand'] as String : 'unknown',
+      lastSeen: json['lastSeen'] is String
+          ? DateTime.tryParse(json['lastSeen'] as String) ?? DateTime.now()
+          : DateTime.now(),
     );
   }
 
@@ -111,8 +129,22 @@ class DeviceInfo {
 
 class PlatformUtils {
   static String get currentOsString {
+    if (kIsWeb) return 'web';
     try {
-      return Uri.base.scheme.startsWith('http') ? 'web' : 'desktop';
+      switch (defaultTargetPlatform) {
+        case TargetPlatform.android:
+          return 'android';
+        case TargetPlatform.iOS:
+          return 'ios';
+        case TargetPlatform.windows:
+          return 'windows';
+        case TargetPlatform.macOS:
+          return 'macos';
+        case TargetPlatform.linux:
+          return 'linux';
+        case TargetPlatform.fuchsia:
+          return 'fuchsia';
+      }
     } catch (_) {
       return 'unknown';
     }

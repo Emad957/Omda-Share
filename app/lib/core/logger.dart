@@ -83,7 +83,14 @@ class AppLogger {
 
       if (logDirPath != null) {
         _logFile = File('$logDirPath/omdashare.log');
-        _fileSink = _logFile!.openWrite(mode: FileMode.write);
+        final sink = _logFile!.openWrite(mode: FileMode.write);
+        sink.done.catchError((Object e) {
+          if (identical(_fileSink, sink)) {
+            _fileSink = null;
+          }
+          debugPrint('[OmdaShare][WARN] Log file sink error: $e');
+        });
+        _fileSink = sink;
         info('Logger initialized. Log file: ${_logFile!.path}', 'OmdaShare');
       }
     } catch (e) {
@@ -143,12 +150,12 @@ class AppLogger {
 
     final formatted = entry.format();
 
-    // Console output for logcat and stdout
-    if (kDebugMode || Platform.isAndroid || Platform.isWindows) {
+    // Console output for logcat and stdout (debug builds only)
+    if (kDebugMode) {
       // ignore: avoid_print
       print(formatted);
+      dev.log(formatted, name: tag, error: error, stackTrace: stackTrace);
     }
-    dev.log(formatted, name: tag, error: error, stackTrace: stackTrace);
 
     // Write to disk
     try {
@@ -178,10 +185,14 @@ class AppLogger {
   }
 
   static Future<void> close() async {
+    final sink = _fileSink;
+    _fileSink = null;
+    if (sink == null) return;
     try {
-      await _fileSink?.flush();
-      await _fileSink?.close();
-      _fileSink = null;
+      await sink.flush();
+    } catch (_) {}
+    try {
+      await sink.close();
     } catch (_) {}
   }
 

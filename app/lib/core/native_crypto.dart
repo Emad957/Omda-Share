@@ -14,11 +14,16 @@ class NativeCrypto {
   static const MethodChannel _channel = MethodChannel('com.omdashare.app/p2p');
 
   static bool? _available;
+  static Future<bool>? _availableFuture;
 
   /// Cached capability check, so this costs one channel round trip per app run.
-  static Future<bool> isAvailable() async {
-    if (!Platform.isAndroid) return false;
-    if (_available != null) return _available!;
+  static Future<bool> isAvailable() {
+    if (!Platform.isAndroid) return Future.value(false);
+    if (_available != null) return Future.value(_available!);
+    return _availableFuture ??= _probe();
+  }
+
+  static Future<bool> _probe() async {
     try {
       _available = await _channel.invokeMethod<bool>('chacha20Available') ?? false;
     } catch (e) {
@@ -47,7 +52,9 @@ class NativeCrypto {
     }
   }
 
-  /// Takes `ciphertext || tag`, returns the plaintext, or null on failure.
+  /// Takes `ciphertext || tag`, returns the plaintext, or null on non-auth failure.
+  /// Rethrows when the platform reports an authentication tag failure so callers
+  /// do not wastefully re-decrypt tampered/corrupt payloads in Dart.
   static Future<Uint8List?> decrypt({
     required Uint8List key,
     required Uint8List nonce,
@@ -59,6 +66,17 @@ class NativeCrypto {
         'nonce': nonce,
         'data': ciphertextAndTag,
       });
+    } on PlatformException catch (e) {
+      final detail = '${e.code} ${e.message ?? ''}'.toLowerCase();
+      if (e.code == 'AEAD_BAD_TAG' ||
+          detail.contains('aeadbadtag') ||
+          detail.contains('bad_decrypt') ||
+          detail.contains('bad tag') ||
+          detail.contains('mac verification') ||
+          detail.contains('tag mismatch')) {
+        rethrow;
+      }
+      return null;
     } catch (_) {
       return null;
     }

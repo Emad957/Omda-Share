@@ -41,7 +41,10 @@ class ChunkStreamer {
     _fileLength = await file.length();
     _raf = await file.open(mode: FileMode.read);
 
-    if (startOffset > 0 && startOffset < _fileLength) {
+    if (startOffset >= _fileLength) {
+      _currentOffset = _fileLength;
+      AppLogger.info('Resuming file $filePath at EOF ($startOffset / $_fileLength) — zero chunks to send');
+    } else if (startOffset > 0) {
       _currentOffset = startOffset;
       await _raf!.setPosition(startOffset);
       AppLogger.info('Resuming file $filePath from offset $startOffset / $_fileLength');

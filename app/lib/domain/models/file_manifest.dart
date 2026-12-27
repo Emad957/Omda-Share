@@ -32,15 +32,28 @@ class FileManifest {
   }
 
   factory FileManifest.fromJson(Map<String, dynamic> json) {
+    final rawSender = json['senderDevice'];
+    final senderMap = rawSender is Map<String, dynamic>
+        ? rawSender
+        : (rawSender is Map ? Map<String, dynamic>.from(rawSender) : <String, dynamic>{});
+    final rawFiles = json['files'];
+    final parsedFiles = rawFiles is List
+        ? rawFiles
+            .whereType<Map>()
+            .map(
+              (e) => FileMetadata.fromJson(
+                e is Map<String, dynamic> ? e : Map<String, dynamic>.from(e),
+              ),
+            )
+            .toList()
+        : <FileMetadata>[];
+
     return FileManifest(
-      sessionId: json['sessionId'] as String? ?? '',
-      senderDevice: DeviceInfo.fromJson(json['senderDevice'] as Map<String, dynamic>? ?? {}),
-      files: (json['files'] as List<dynamic>?)
-              ?.map((e) => FileMetadata.fromJson(e as Map<String, dynamic>))
-              .toList() ??
-          [],
-      pairingCode: json['pairingCode'] as String? ?? '',
-      createdAt: json['createdAt'] != null
+      sessionId: json['sessionId'] is String ? json['sessionId'] as String : '',
+      senderDevice: DeviceInfo.fromJson(senderMap),
+      files: parsedFiles,
+      pairingCode: json['pairingCode'] is String ? json['pairingCode'] as String : '',
+      createdAt: json['createdAt'] is String
           ? DateTime.tryParse(json['createdAt'] as String) ?? DateTime.now()
           : DateTime.now(),
     );

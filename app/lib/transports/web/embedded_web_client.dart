@@ -8,9 +8,6 @@ const String kEmbeddedWebClientHtml = r'''<!DOCTYPE html>
   <title>OmdaShare</title>
   <meta name="description" content="OmdaShare">
   <meta name="theme-color" content="#F6F6F4">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <style>
     /* ── Tokens ─────────────────────────────────────────────── */
     :root {
@@ -463,6 +460,8 @@ const T = {
     btnDownload:     'تحميل',
     statusPending:   'انتظار',
     statusDone:      'تم',
+    statusFailed:    'فشل',
+    statusDeclined:  'مرفوض',
     noFiles:         'لا توجد ملفات مشتركة',
     loadError:       'تعذّر تحميل الملفات',
     pinTitle:        'أدخل رمز الحماية (PIN)',
@@ -486,6 +485,8 @@ const T = {
     btnDownload:     'Download',
     statusPending:   'Waiting',
     statusDone:      'Done',
+    statusFailed:    'Failed',
+    statusDeclined:  'Declined',
     noFiles:         'No shared files',
     loadError:       'Could not load files',
     pinTitle:        'Enter access PIN',
@@ -509,6 +510,8 @@ const T = {
     btnDownload:     'Télécharger',
     statusPending:   'En attente',
     statusDone:      'Terminé',
+    statusFailed:    'Échec',
+    statusDeclined:  'Refusé',
     noFiles:         'Aucun fichier partagé',
     loadError:       'Impossible de charger les fichiers',
     pinTitle:        'Saisir le code PIN',
@@ -532,6 +535,8 @@ const T = {
     btnDownload:     'Descargar',
     statusPending:   'En espera',
     statusDone:      'Listo',
+    statusFailed:    'Error',
+    statusDeclined:  'Rechazado',
     noFiles:         'No hay archivos compartidos',
     loadError:       'No se pudieron cargar los archivos',
     pinTitle:        'Ingresa el PIN de acceso',
@@ -555,6 +560,8 @@ const T = {
     btnDownload:     'Herunterladen',
     statusPending:   'Wartet',
     statusDone:      'Fertig',
+    statusFailed:    'Fehler',
+    statusDeclined:  'Abgelehnt',
     noFiles:         'Keine geteilten Dateien',
     loadError:       'Dateien konnten nicht geladen werden',
     pinTitle:        'Zugangs-PIN eingeben',
@@ -578,6 +585,8 @@ const T = {
     btnDownload:     'ڈاؤن لوڈ',
     statusPending:   'انتظار',
     statusDone:      'مکمل',
+    statusFailed:    'ناکام',
+    statusDeclined:  'مسترد',
     noFiles:         'کوئی شیئر کردہ فائل نہیں',
     loadError:       'فائلیں لوڈ نہیں ہو سکیں',
     pinTitle:        'رسائی پن (PIN) درج کریں',
@@ -725,6 +734,7 @@ async function loadManifest(isPoll = false) {
   try {
     const res = await fetch('/manifest', { cache: 'no-store' });
     if (res.status === 401) {
+      if (isPoll && uploadInProgress) return;
       document.getElementById('mainContent').style.display = 'none';
       document.getElementById('pinGate').classList.add('visible');
       document.getElementById('pinInput').focus();
@@ -762,7 +772,9 @@ async function loadManifest(isPoll = false) {
       return;
     }
 
-    document.getElementById('btnDownloadAll').style.display = 'flex';
+    // Only offer "Download all as ZIP" when there are multiple files;
+    // a single large video should be downloaded directly via its row button.
+    document.getElementById('btnDownloadAll').style.display = files.length > 1 ? 'flex' : 'none';
 
     document.getElementById('fileList').innerHTML = files.map(f => {
       const type = getFileType(f.name);
@@ -825,10 +837,11 @@ async function handleFiles(files) {
   // Build queue items
   const items = list.map((file, i) => {
     const id = `upl-${i}`;
+    const safeName = escHtml(file.name);
     queue.insertAdjacentHTML('beforeend', `
       <div class="upload-item" id="${id}">
         <div class="upload-item-head">
-          <span class="upload-item-name">${file.name}</span>
+          <span class="upload-item-name" title="${safeName}">${safeName}</span>
           <span class="upload-item-size">${fmtBytes(file.size)}</span>
           <span class="upload-item-status" id="${id}-status">${t('statusPending')}</span>
         </div>
@@ -840,18 +853,41 @@ async function handleFiles(files) {
   });
 
   let doneBytes = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  let authRequired = false;
   for (const { file, id } of items) {
-    await uploadFile(file, id, doneBytes, totalBytes);
-    doneBytes += file.size || 0;
+    const outcome = await uploadFile(file, id, doneBytes, totalBytes);
+    if (outcome === 'ok') {
+      succeededCount++;
+      doneBytes += file.size || 0;
+    } else {
+      failedCount++;
+      if (outcome === 'auth') {
+        authRequired = true;
+        break;
+      }
+    }
     setProgress(doneBytes, totalBytes);
   }
 
-  // All done
   uploadInProgress = false;
-  setProgress(totalBytes, totalBytes);
   speedRow.classList.remove('visible');
-  queue.classList.remove('visible');
-  document.getElementById('uploadSuccess').classList.add('visible');
+  if (authRequired) {
+    resetUpload();
+    await loadManifest(false);
+    return;
+  }
+  if (failedCount === 0 && succeededCount > 0) {
+    setProgress(totalBytes, totalBytes);
+    queue.classList.remove('visible');
+    document.getElementById('uploadSuccess').classList.add('visible');
+  } else {
+    // Keep the queue visible so the user clearly sees which files failed/were declined,
+    // and let them retry by revealing the upload zone again.
+    document.getElementById('uploadZone').style.display = '';
+    document.getElementById('fileInput').value = '';
+  }
 }
 
 function uploadFile(file, id, baseBytes, totalBytes) {
@@ -869,18 +905,18 @@ function uploadFile(file, id, baseBytes, totalBytes) {
     let lastLoaded = 0;
 
     xhr.upload.onprogress = (e) => {
-      if (!e.lengthComputable) return;
+      if (!e.lengthComputable || !(e.total > 0)) return;
       row.classList.add('is-active');
-      const pct = Math.round((e.loaded / e.total) * 100);
+      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
       bar.style.width = pct + '%';
       status.textContent = pct + '%';
       setProgress(baseBytes + e.loaded, totalBytes);
 
-      // Speed calculation
+      // Speed calculation (smoothed over 0.5s windows to avoid jittery ETAs)
       const now     = Date.now();
       const elapsed = (now - startTime) / 1000;
       const bytes   = e.loaded - lastLoaded;
-      if (elapsed > 0.3) {
+      if (elapsed > 0.5 && bytes >= 0) {
         const speed = bytes / elapsed;
         speedEl.textContent = fmtBytes(speed) + '/s';
         lastLoaded = e.loaded;
@@ -890,10 +926,22 @@ function uploadFile(file, id, baseBytes, totalBytes) {
 
     xhr.onload = () => {
       row.classList.remove('is-active');
-      if (xhr.status >= 400) {
-        status.textContent = '✕';
+      if (xhr.status === 401) {
+        status.textContent = t('statusFailed');
         status.classList.add('error');
-        resolve();
+        resolve('auth');
+        return;
+      }
+      if (xhr.status === 403) {
+        status.textContent = t('statusDeclined');
+        status.classList.add('error');
+        resolve('declined');
+        return;
+      }
+      if (xhr.status >= 400 || xhr.status === 0) {
+        status.textContent = t('statusFailed');
+        status.classList.add('error');
+        resolve('error');
         return;
       }
       bar.style.width = '100%';
@@ -901,13 +949,19 @@ function uploadFile(file, id, baseBytes, totalBytes) {
       status.textContent = t('statusDone');
       status.classList.add('done');
       setProgress(baseBytes + (file.size || 0), totalBytes);
-      resolve();
+      resolve('ok');
     };
     xhr.onerror = () => {
       row.classList.remove('is-active');
-      status.textContent = '✕';
+      status.textContent = t('statusFailed');
       status.classList.add('error');
-      resolve(); // continue with next files
+      resolve('error');
+    };
+    xhr.onabort = () => {
+      row.classList.remove('is-active');
+      status.textContent = t('statusFailed');
+      status.classList.add('error');
+      resolve('error');
     };
     xhr.send(file);
   });

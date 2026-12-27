@@ -21,26 +21,31 @@ class InboundApprovalDialog {
     _isShowing = true;
 
     final strings = AppStrings.of(context);
+    final navigator = Navigator.of(context);
     bool alwaysAccept = false;
+    bool handled = false;
+    bool? result;
 
     try {
-      return await showModalBottomSheet<bool>(
+      result = await showModalBottomSheet<bool>(
         context: context,
         isDismissible: false,
         enableDrag: false,
         isScrollControlled: true,
-        builder: (ctx) {
+        builder: (sheetContext) {
           return StatefulBuilder(
-            builder: (context, setState) {
-              final theme = Theme.of(context);
+            builder: (innerContext, setState) {
+              final theme = Theme.of(innerContext);
               final isDark = theme.brightness == Brightness.dark;
+              final availableBytes = controller.pendingAvailableBytes;
 
               return PopScope(
                 canPop: false,
                 onPopInvokedWithResult: (didPop, _) {
-                  if (didPop) return;
+                  if (didPop || handled) return;
+                  handled = true;
                   controller.rejectPendingTransfer();
-                  Navigator.pop(ctx, false);
+                  Navigator.pop(sheetContext, false);
                 },
                 child: SafeArea(
                   top: false,
@@ -63,17 +68,40 @@ class InboundApprovalDialog {
                           ),
                         ),
                         const SizedBox(height: 4),
-                        UnitText(
-                          controller.pendingAvailableBytes != null
-                              ? '${FormatUtils.formatBytes(manifest.totalBytes)} · ${strings.freeSpaceLabel(FormatUtils.formatBytes(controller.pendingAvailableBytes!))}'
-                              : FormatUtils.formatBytes(manifest.totalBytes),
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: isDark
-                                ? AppTheme.darkMuted
-                                : AppTheme.mutedLight,
+                        if (availableBytes != null)
+                          Wrap(
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              UnitText(
+                                FormatUtils.formatBytes(manifest.totalBytes),
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: isDark
+                                      ? AppTheme.darkMuted
+                                      : AppTheme.mutedLight,
+                                ),
+                              ),
+                              Text(
+                                ' · ${strings.freeSpaceLabel('\u2066${FormatUtils.formatBytes(availableBytes)}\u2069')}',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: isDark
+                                      ? AppTheme.darkMuted
+                                      : AppTheme.mutedLight,
+                                ),
+                              ),
+                            ],
+                          )
+                        else
+                          UnitText(
+                            FormatUtils.formatBytes(manifest.totalBytes),
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: isDark
+                                  ? AppTheme.darkMuted
+                                  : AppTheme.mutedLight,
+                            ),
                           ),
-                        ),
 
                         if (controller.hasInsufficientDiskSpace) ...[
                           const SizedBox(height: 14),
@@ -83,10 +111,11 @@ class InboundApprovalDialog {
                               vertical: 10,
                             ),
                             decoration: BoxDecoration(
-                              color: AppTheme.errorContainerOf(context),
+                              color: AppTheme.errorContainerOf(innerContext),
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(
-                                color: AppTheme.errorOf(context).withValues(alpha: 0.35),
+                                color: AppTheme.errorOf(innerContext)
+                                    .withValues(alpha: 0.35),
                               ),
                             ),
                             child: Row(
@@ -94,7 +123,7 @@ class InboundApprovalDialog {
                                 Icon(
                                   Icons.sd_storage_outlined,
                                   size: 18,
-                                  color: AppTheme.errorOf(context),
+                                  color: AppTheme.errorOf(innerContext),
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
@@ -103,7 +132,7 @@ class InboundApprovalDialog {
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
-                                      color: AppTheme.errorOf(context),
+                                      color: AppTheme.errorOf(innerContext),
                                     ),
                                   ),
                                 ),
@@ -155,8 +184,10 @@ class InboundApprovalDialog {
                             Expanded(
                               child: OutlinedButton(
                                 onPressed: () {
+                                  if (handled) return;
+                                  handled = true;
                                   controller.rejectPendingTransfer();
-                                  Navigator.pop(ctx, false);
+                                  Navigator.pop(sheetContext, false);
                                 },
                                 child: Text(strings.reject),
                               ),
@@ -165,18 +196,22 @@ class InboundApprovalDialog {
                             Expanded(
                               child: ElevatedButton(
                                 onPressed: () {
-                                  Navigator.pop(ctx, true);
+                                  if (handled) return;
+                                  handled = true;
+                                  Navigator.pop(sheetContext, true);
                                   controller.approvePendingTransfer(
                                     alwaysTrust: alwaysAccept,
                                   );
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => TransferScreen(
-                                        controller: controller,
+                                  if (navigator.mounted &&
+                                      !TransferScreen.isOpen) {
+                                    navigator.push(
+                                      MaterialPageRoute(
+                                        builder: (_) => TransferScreen(
+                                          controller: controller,
+                                        ),
                                       ),
-                                    ),
-                                  );
+                                    );
+                                  }
                                 },
                                 child: Text(strings.accept),
                               ),
@@ -192,7 +227,11 @@ class InboundApprovalDialog {
           );
         },
       );
+      return result;
     } finally {
+      if (!handled && result == null && controller.hasPendingApproval) {
+        controller.rejectPendingTransfer();
+      }
       _isShowing = false;
     }
   }

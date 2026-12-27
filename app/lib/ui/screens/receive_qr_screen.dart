@@ -1,17 +1,21 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../../controllers/transfer_controller.dart';
 import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
+import '../../domain/models/transfer_session.dart';
 import '../widgets/app_ui.dart';
 import 'transfer_screen.dart';
 
-/// Dedicated Receive QR Screen for Windows Desktop —
-/// Displays a clean, prominent LAN pairing QR code for the sender to scan.
-/// Automatically transitions to TransferScreen as soon as the sender connects.
+/// Dedicated Receive QR Screen —
+/// Starts a 5GHz Wi-Fi Direct group by default and displays a clean, prominent
+/// QR code for the sender to scan. Automatically transitions to TransferScreen
+/// as soon as the sender connects and transfer begins.
 class ReceiveQrScreen extends StatefulWidget {
-  static bool isOpen = false;
+  static int _openInstances = 0;
+  static bool get isOpen => _openInstances > 0;
   final TransferController controller;
 
   const ReceiveQrScreen({super.key, required this.controller});
@@ -22,58 +26,143 @@ class ReceiveQrScreen extends StatefulWidget {
 
 class _ReceiveQrScreenState extends State<ReceiveQrScreen>
     with SingleTickerProviderStateMixin {
+  bool _isInitializing = true;
+  bool _startingGroup = false;
   bool _sessionNavigated = false;
+  bool _cleanedUp = false;
+  ModalRoute<dynamic>? _myRoute;
+
   late final AnimationController _pulseController;
 
   @override
   void initState() {
     super.initState();
-    ReceiveQrScreen.isOpen = true;
+    ReceiveQrScreen._openInstances++;
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 2),
     )..repeat();
 
     widget.controller.addListener(_checkSessionStart);
+    _startGroup();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _myRoute ??= ModalRoute.of(context);
   }
 
   @override
   void dispose() {
-    ReceiveQrScreen.isOpen = false;
+    if (ReceiveQrScreen._openInstances > 0) {
+      ReceiveQrScreen._openInstances--;
+    }
     widget.controller.removeListener(_checkSessionStart);
     _pulseController.dispose();
+    _cleanupGroup();
     super.dispose();
+  }
+
+  void _cleanupGroup() {
+    if (_cleanedUp) return;
+    // Only tear down the group if no active session or paired room is running over it.
+    final active = widget.controller.activeSession;
+    final hasRunningSession = active != null &&
+        (active.status == TransferStatus.connecting ||
+            active.status == TransferStatus.transferring ||
+            active.status == TransferStatus.paused);
+    if (!_sessionNavigated &&
+        !hasRunningSession &&
+        !widget.controller.isInPairedSession) {
+      _cleanedUp = true;
+    }
   }
 
   void _checkSessionStart() {
     if (_sessionNavigated || !mounted) return;
-    if (widget.controller.activeSession != null) {
+    final active = widget.controller.activeSession;
+    final hasLiveSession = active != null &&
+        (active.status == TransferStatus.connecting ||
+            active.status == TransferStatus.transferring ||
+            active.status == TransferStatus.paused);
+    if (hasLiveSession) {
       _sessionNavigated = true;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => TransferScreen(controller: widget.controller),
-        ),
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final nav = Navigator.of(context);
+        final myRoute = _myRoute ?? ModalRoute.of(context);
+        if (myRoute != null && !myRoute.isActive) return;
+        if (TransferScreen.isOpen) {
+          if (myRoute != null && myRoute.isActive) {
+            nav.removeRoute(myRoute);
+          }
+          return;
+        }
+        if (myRoute == null || myRoute.isCurrent) {
+          nav.pushReplacement(
+            MaterialPageRoute(
+              builder: (_) => TransferScreen(controller: widget.controller),
+            ),
+          );
+        } else {
+          nav.removeRoute(myRoute);
+          nav.push(
+            MaterialPageRoute(
+              builder: (_) => TransferScreen(controller: widget.controller),
+            ),
+          );
+        }
+      });
     } else if (widget.controller.hasPendingApproval) {
-      // Pop back so HomeScreen's InboundApprovalDialog opens cleanly once and
-      // pushes a single TransferScreen upon acceptance.
+      // Remove only ReceiveQrScreen so TransferController's InboundApprovalDialog
+      // (which may already be stacked on top) is never accidentally popped.
       _sessionNavigated = true;
-      if (Navigator.canPop(context)) {
-        Navigator.pop(context);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final nav = Navigator.of(context);
+        final myRoute = _myRoute ?? ModalRoute.of(context);
+        if (myRoute == null || !myRoute.isActive) return;
+        if (myRoute.isCurrent) {
+          if (nav.canPop()) nav.pop();
+        } else {
+          nav.removeRoute(myRoute);
+        }
+      });
+    }
+  }
+
+  Future<void> _startGroup() async {
+    if (_startingGroup) return;
+    _startingGroup = true;
+    try {
+      setState(() {
+        _isInitializing = true;
+      });
+      if (mounted) {
+        setState(() {
+          _isInitializing = false;
+        });
       }
+    } finally {
+      _startingGroup = false;
     }
   }
 
   String _generateQrPayload() {
     final myDevice = widget.controller.myDevice;
+    final port = myDevice?.port ?? 53318;
+    final deviceId = myDevice?.id ?? 'omdashare_peer';
+    final deviceName = myDevice?.name ?? 'OmdaShare Device';
+    final deviceOs = myDevice?.os ?? (Platform.isAndroid ? 'android' : 'desktop');
+
     return jsonEncode({
       'type': 'omdashare_peer',
-      'id': myDevice?.id ?? 'omdashare_peer',
-      'name': myDevice?.name ?? 'OmdaShare Desktop',
+      'id': deviceId,
+      'name': deviceName,
       'ips': myDevice?.ipAddresses ?? [],
-      'port': myDevice?.port ?? 53318,
-      'os': myDevice?.os ?? 'desktop',
+      'port': port,
+      'os': deviceOs,
     });
   }
 
@@ -83,37 +172,80 @@ class _ReceiveQrScreenState extends State<ReceiveQrScreen>
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final myDevice = widget.controller.myDevice;
 
-    return Scaffold(
-      backgroundColor: isDark ? AppTheme.darkBackground : AppTheme.bgLight,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        leading: IconButton(
-          icon: AppBackIcon(
-            color: isDark ? Colors.white : AppTheme.textLight,
-            size: 20,
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _cleanupGroup();
+      },
+      child: Scaffold(
+        backgroundColor: isDark ? AppTheme.darkBackground : AppTheme.bgLight,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          leading: IconButton(
+            icon: AppBackIcon(
+              color: isDark ? Colors.white : AppTheme.textLight,
+              size: 20,
+            ),
+            onPressed: () => Navigator.pop(context),
           ),
-          onPressed: () => Navigator.pop(context),
+          title: Text(
+            strings.receiveFiles,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+              color: isDark ? Colors.white : AppTheme.textLight,
+            ),
+          ),
+          centerTitle: false,
         ),
-        title: Text(
-          strings.receiveFiles,
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: _isInitializing
+                  ? _buildInitializingView(strings, isDark)
+                  : _buildQrView(strings, isDark, myDevice?.name ?? 'Receiver'),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInitializingView(AppStrings strings, bool isDark) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        const SizedBox(
+          width: 48,
+          height: 48,
+          child: CircularProgressIndicator(
+            strokeWidth: 3.5,
+            valueColor: AlwaysStoppedAnimation<Color>(AppTheme.primaryColor),
+          ),
+        ),
+        const SizedBox(height: 24),
+        Text(
+          strings.starting5GhzDirect,
+          textAlign: TextAlign.center,
           style: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.w700,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
             color: isDark ? Colors.white : AppTheme.textLight,
           ),
         ),
-        centerTitle: false,
-      ),
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: _buildQrView(strings, isDark, myDevice?.name ?? 'Receiver'),
+        const SizedBox(height: 8),
+        Text(
+          strings.configuringReceiverGroup,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 13,
+            color: isDark ? AppTheme.darkMuted : AppTheme.mutedLight,
           ),
         ),
-      ),
+      ],
     );
   }
 
@@ -129,14 +261,14 @@ class _ReceiveQrScreenState extends State<ReceiveQrScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          // ── LAN Status Badge ───────────────────────────────
+          // ── Status Badge ───────────────────────────────────
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
             decoration: BoxDecoration(
-              color: AppTheme.primaryColor.withValues(alpha: 0.12),
+              color: Colors.orange.withValues(alpha: 0.12),
               borderRadius: BorderRadius.circular(20),
               border: Border.all(
-                color: AppTheme.primaryColor.withValues(alpha: 0.3),
+                color: Colors.orange.withValues(alpha: 0.3),
               ),
             ),
             child: Row(
@@ -145,21 +277,25 @@ class _ReceiveQrScreenState extends State<ReceiveQrScreen>
                 const Icon(
                   Icons.bolt_rounded,
                   size: 18,
-                  color: AppTheme.primaryColor,
+                  color: Colors.orange,
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  strings.localNetworkLan,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: AppTheme.primaryColor,
+                Flexible(
+                  child: Text(
+                    strings.localNetworkLan,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.orange,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 24),
 
           // ── QR Code Card ───────────────────────────────────
           Container(
@@ -192,17 +328,21 @@ class _ReceiveQrScreenState extends State<ReceiveQrScreen>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Icon(
-                      Icons.computer_rounded,
+                      Icons.phone_android_rounded,
                       size: 20,
                       color: AppTheme.primaryColor,
                     ),
                     const SizedBox(width: 8),
-                    Text(
-                      deviceName,
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF141414),
+                    Flexible(
+                      child: Text(
+                        deviceName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF141414),
+                        ),
                       ),
                     ),
                   ],

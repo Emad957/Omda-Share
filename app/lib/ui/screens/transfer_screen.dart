@@ -5,6 +5,7 @@ import '../../core/app_strings.dart';
 import '../../core/app_theme.dart';
 import '../../core/logger.dart';
 import '../../core/utils.dart';
+import '../../domain/models/device_info.dart';
 import '../../domain/models/file_metadata.dart';
 import '../../domain/models/transfer_session.dart';
 import '../../services/file_opener_service.dart';
@@ -16,19 +17,65 @@ import 'send_picker_screen.dart';
 /// Before the first byte arrives the big number is replaced by what is
 /// actually happening ("waiting for Ahmed to accept"), because a frozen 0 %
 /// for a minute is what makes people force-quit the app.
-class TransferScreen extends StatelessWidget {
+class TransferScreen extends StatefulWidget {
+  static int _openInstances = 0;
+  static bool get isOpen => _openInstances > 0;
+
   final TransferController controller;
 
   const TransferScreen({super.key, required this.controller});
 
-  void _safePop(BuildContext context) {
+  @override
+  State<TransferScreen> createState() => _TransferScreenState();
+}
+
+class _TransferScreenState extends State<TransferScreen> {
+  bool _closing = false;
+
+  TransferController get controller => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    TransferScreen._openInstances++;
+  }
+
+  @override
+  void dispose() {
+    if (TransferScreen._openInstances > 0) {
+      TransferScreen._openInstances--;
+    }
+    super.dispose();
+  }
+
+  void _safePop() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
     final nav = Navigator.of(context);
     if (nav.canPop()) {
       nav.pop();
     }
   }
 
-  Widget _buildGroupedFilesList(TransferSession session, bool isDark, AppStrings strings) {
+  Future<void> _closeSessionAndPop() async {
+    if (_closing) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    _closing = true;
+    try {
+      await controller.finishActiveScreenSession();
+      if (mounted) _safePop();
+    } finally {
+      if (mounted) _closing = false;
+    }
+  }
+
+  Widget _buildGroupedFilesList(
+    TransferSession session,
+    bool isDark,
+    AppStrings strings,
+  ) {
     final Map<String, List<FileMetadata>> folderGroups = {};
     final List<FileMetadata> standalone = [];
 
@@ -42,72 +89,112 @@ class TransferScreen extends StatelessWidget {
       }
     }
 
-    final entries = <Widget>[];
-    final totalEntries = folderGroups.length + standalone.length;
-    int idx = 0;
+    final folderEntries = folderGroups.entries.toList();
+    final totalEntries = folderEntries.length + standalone.length;
 
-    for (final entry in folderGroups.entries) {
-      entries.add(
-        _FolderRow(
-          folderName: entry.key,
-          files: entry.value,
-          session: session,
-          last: idx == totalEntries - 1,
-          isDark: isDark,
-          strings: strings,
-        ),
-      );
-      idx++;
-    }
-
-    for (final f in standalone) {
-      entries.add(
-        _FileRow(
+    return ListView.builder(
+      itemCount: totalEntries,
+      itemBuilder: (context, idx) {
+        final isLast = idx == totalEntries - 1;
+        if (idx < folderEntries.length) {
+          final entry = folderEntries[idx];
+          return _FolderRow(
+            folderName: entry.key,
+            files: entry.value,
+            session: session,
+            last: isLast,
+            isDark: isDark,
+            strings: strings,
+          );
+        }
+        final f = standalone[idx - folderEntries.length];
+        return _FileRow(
           file: f,
           status: session.fileStatuses[f.id] ?? FileTransferStatus.pending,
           progress: session.fileProgress(f.id),
           localPath: session.fileLocalPaths[f.id] ?? f.localAbsolutePath,
-          last: idx == totalEntries - 1,
+          last: isLast,
           isDark: isDark,
           strings: strings,
-        ),
-      );
-      idx++;
-    }
-
-    return ListView(shrinkWrap: true, children: entries);
+        );
+      },
+    );
   }
 
-  Future<void> _handleBackPress(BuildContext context, bool isRunning, AppStrings strings) async {
-    if (isRunning) {
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(strings.cancelTransferConfirm),
-          content: Text(strings.cancelDisconnectBody),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(strings.keepTransferring),
+  Future<void> _confirmAndCancel(AppStrings strings, String body) async {
+    if (_closing) return;
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+    bool dialogHandled = false;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(strings.cancelTransferConfirm),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () {
+              if (dialogHandled) return;
+              dialogHandled = true;
+              Navigator.pop(ctx, false);
+            },
+            child: Text(strings.keepTransferring),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.errorOf(ctx),
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.errorOf(ctx),
-                foregroundColor: Theme.of(ctx).colorScheme.onError,
-              ),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(strings.yesCancel),
-            ),
-          ],
-        ),
-      );
-      if (confirm == true && context.mounted) {
-        await controller.finishActiveScreenSession();
-        if (context.mounted) _safePop(context);
+            onPressed: () {
+              if (dialogHandled) return;
+              dialogHandled = true;
+              Navigator.pop(ctx, true);
+            },
+            child: Text(strings.yesCancel),
+          ),
+        ],
+      ),
+    );
+    if (confirm == true && mounted) {
+      await _closeSessionAndPop();
+    }
+  }
+
+  Future<void> _retryFailedSession(
+    TransferSession session,
+    List<FileMetadata> retryableFiles,
+    AppStrings strings,
+  ) async {
+    if (_closing || retryableFiles.isEmpty) return;
+    _closing = true;
+    try {
+      final existing = <FileMetadata>[];
+      for (final f in retryableFiles) {
+        final path = f.localAbsolutePath;
+        if (path != null && path.isNotEmpty && await File(path).exists()) {
+          existing.add(f);
+        }
       }
+      if (!mounted) return;
+      if (existing.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(strings.fileNotFound)),
+        );
+        return;
+      }
+      controller.clearSelectedFiles();
+      controller.addFiles(existing);
+      await controller.sendToDevice(session.peerDevice);
+    } finally {
+      if (mounted) _closing = false;
+    }
+  }
+
+  Future<void> _handleBackPress(bool isRunning, AppStrings strings) async {
+    if (isRunning) {
+      await _confirmAndCancel(strings, strings.cancelDisconnectBody);
     } else {
-      await controller.finishActiveScreenSession();
-      if (context.mounted) _safePop(context);
+      await _closeSessionAndPop();
     }
   }
 
@@ -127,37 +214,55 @@ class TransferScreen extends StatelessWidget {
           return Scaffold(
             backgroundColor: isDark ? AppTheme.darkBackground : AppTheme.bgLight,
             body: SafeArea(
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2.2),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      strings.startingEllipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        color: isDark ? AppTheme.darkMuted : AppTheme.mutedLight,
+              child: Stack(
+                children: [
+                  Align(
+                    alignment: AlignmentDirectional.topStart,
+                    child: Padding(
+                      padding: const EdgeInsets.all(8),
+                      child: IconButton(
+                        icon: const AppBackIcon(size: 20),
+                        onPressed: _safePop,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        ),
+                        const SizedBox(height: 16),
+                        Text(
+                          strings.startingEllipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            color: isDark ? AppTheme.darkMuted : AppTheme.mutedLight,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           );
         }
 
+        final isConnecting = session.status == TransferStatus.connecting;
+        final isWaitingApproval =
+            session.status == TransferStatus.waitingApproval;
         final isTransferring = session.status == TransferStatus.transferring;
         final isCompleted = session.status == TransferStatus.completed;
         final isFailed = session.status == TransferStatus.failed;
         final isCancelled = session.status == TransferStatus.cancelled;
         final isPeerCancelled = isCancelled && session.errorMessage == 'PEER_CANCELLED';
         final isPaused = session.status == TransferStatus.paused;
-        final isRunning = isTransferring || isPaused;
+        final isRunning =
+            isConnecting || isWaitingApproval || isTransferring || isPaused;
         final isStreaming = isTransferring &&
             session.stage == TransferStage.streaming;
         final isVerifying = isTransferring &&
@@ -197,19 +302,46 @@ class TransferScreen extends StatelessWidget {
           final eta = session.etaSeconds > 0
               ? ' · ${strings.timeLeftLabel(FormatUtils.formatDuration(session.etaSeconds))}'
               : '';
-          // Show active link band truthfully: 5 GHz, 2.4 GHz, or Wired speed.
+          // Show active link band truthfully (showing both sides if they differ).
           final bandInfo = controller.wifiBandInfo;
           final bandName = bandInfo?.band ?? '';
+          String fmtBand(String raw) {
+            final compact = raw.replaceAll(' ', '').toLowerCase();
+            if (compact == '5ghz') return '5 GHz';
+            if (compact == '6ghz') return '6 GHz';
+            if (compact == '2.4ghz') return '2.4 GHz';
+            return '';
+          }
+
+          final localBandLabel = bandInfo != null
+              ? (bandInfo.is5Ghz
+                  ? fmtBand(bandName.isEmpty ? '5GHz' : bandName)
+                  : fmtBand(bandName))
+              : '';
+          final matchedPeer = controller.discoveredPeers
+              .cast<DeviceInfo?>()
+              .firstWhere(
+                (p) => p?.id == session.peerDevice.id,
+                orElse: () => null,
+              );
+          final peerBandLabel = fmtBand(
+            matchedPeer != null && matchedPeer.wifiBand != 'unknown'
+                ? matchedPeer.wifiBand
+                : session.peerDevice.wifiBand,
+          );
+
           String bandHint = '';
-          if (bandInfo != null) {
-            if (bandInfo.is5Ghz) {
-              bandHint = ' · 5 GHz';
-            } else if (bandName == '2.4GHz' || bandName == '2.4 GHz') {
-              bandHint = ' · 2.4 GHz';
-            } else if (bandName == 'Wired') {
-              final mbps = bandInfo.linkSpeedMbps > 0 ? ' ${bandInfo.linkSpeedMbps}Mbps' : '';
-              bandHint = ' · ${strings.wired}$mbps';
-            }
+          if (localBandLabel.isNotEmpty &&
+              peerBandLabel.isNotEmpty &&
+              localBandLabel != peerBandLabel) {
+            bandHint = ' · $localBandLabel ↔ $peerBandLabel';
+          } else if (localBandLabel.isNotEmpty) {
+            bandHint = ' · $localBandLabel';
+          } else if (peerBandLabel.isNotEmpty) {
+            bandHint = ' · $peerBandLabel';
+          } else if (bandName == 'Wired') {
+            final mbps = bandInfo!.linkSpeedMbps > 0 ? ' ${bandInfo.linkSpeedMbps}Mbps' : '';
+            bandHint = ' · ${strings.wired}$mbps';
           }
           contextLine =
               '${FormatUtils.formatSpeed(session.currentSpeedBytesPerSec)}$eta$bandHint';
@@ -230,7 +362,7 @@ class TransferScreen extends StatelessWidget {
           canPop: false,
           onPopInvokedWithResult: (didPop, result) async {
             if (didPop) return;
-            await _handleBackPress(context, isRunning, strings);
+            await _handleBackPress(isRunning, strings);
           },
           child: Scaffold(
             backgroundColor: isDark ? AppTheme.darkBackground : AppTheme.bgLight,
@@ -248,7 +380,7 @@ class TransferScreen extends StatelessWidget {
                           children: [
                             IconButton(
                               icon: const AppBackIcon(size: 20),
-                              onPressed: () => _handleBackPress(context, isRunning, strings),
+                              onPressed: () => _handleBackPress(isRunning, strings),
                             ),
                           Expanded(
                             child: Text(
@@ -357,6 +489,33 @@ class TransferScreen extends StatelessWidget {
                               ),
                             ),
                           ],
+                          if (isRunning &&
+                              controller.is24GhzWarning &&
+                              !(session.activeEndpoint ?? '').contains('192.168.49.') &&
+                              !(session.activeEndpoint ?? '').contains('192.168.43.') &&
+                              !(session.activeEndpoint ?? '').contains('192.168.137.')) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.info_outline_rounded,
+                                  size: 14,
+                                  color: AppTheme.textSecondaryOf(context),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    strings.slow24GhzTip,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      height: 1.35,
+                                      color: AppTheme.textSecondaryOf(context),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -423,6 +582,11 @@ class TransferScreen extends StatelessWidget {
                       isCompleted: isCompleted,
                       isFailed: isFailed,
                       isDark: isDark,
+                      onCancelPressed: () =>
+                          _confirmAndCancel(strings, strings.cancelTransferBody),
+                      onDonePressed: _closeSessionAndPop,
+                      onRetryPressed: (files) =>
+                          _retryFailedSession(session, files, strings),
                     ),
                   ],
                 ),
@@ -444,6 +608,9 @@ class _BottomAction extends StatelessWidget {
   final bool isCompleted;
   final bool isFailed;
   final bool isDark;
+  final VoidCallback onCancelPressed;
+  final VoidCallback onDonePressed;
+  final ValueChanged<List<FileMetadata>> onRetryPressed;
 
   const _BottomAction({
     required this.session,
@@ -453,6 +620,9 @@ class _BottomAction extends StatelessWidget {
     required this.isCompleted,
     required this.isFailed,
     required this.isDark,
+    required this.onCancelPressed,
+    required this.onDonePressed,
+    required this.onRetryPressed,
   });
 
   void _openPicker(BuildContext context) {
@@ -467,11 +637,21 @@ class _BottomAction extends StatelessWidget {
     );
   }
 
+  Widget _compactLabel(String text) => Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        softWrap: false,
+      );
+
   @override
   Widget build(BuildContext context) {
-    final canRetry = isFailed &&
-        session.isSender &&
-        controller.selectedFiles.isNotEmpty;
+    final retryableFiles = (isFailed && session.isSender)
+        ? session.manifest.files
+            .where((f) => (f.localAbsolutePath ?? '').isNotEmpty)
+            .toList()
+        : const <FileMetadata>[];
+    final canRetry = retryableFiles.isNotEmpty;
 
     Widget bar(List<Widget> children) => Container(
           decoration: BoxDecoration(
@@ -483,87 +663,60 @@ class _BottomAction extends StatelessWidget {
 
     if (isRunning) {
       final isPaused = session.status == TransferStatus.paused;
+      final canPause = session.status == TransferStatus.transferring || isPaused;
       return bar([
         // Cancel button
         Expanded(
           flex: 3,
           child: OutlinedButton(
-            onPressed: () async {
-              final confirm = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: Text(strings.cancelTransferConfirm),
-                  content: Text(strings.cancelTransferBody),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx, false),
-                      child: Text(strings.keepTransferring),
-                    ),
-                    ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.errorOf(ctx),
-                        foregroundColor: Theme.of(ctx).colorScheme.onError,
-                      ),
-                      onPressed: () => Navigator.pop(ctx, true),
-                      child: Text(strings.yesCancel),
-                    ),
-                  ],
-                ),
-              );
-              if (confirm == true) {
-                await controller.finishActiveScreenSession();
-                if (context.mounted) {
-                  final nav = Navigator.of(context);
-                  if (nav.canPop()) nav.pop();
-                }
-              }
-            },
+            onPressed: onCancelPressed,
             style: OutlinedButton.styleFrom(
               foregroundColor: AppTheme.errorOf(context),
               side: BorderSide(
                 color: AppTheme.errorOf(context).withValues(alpha: 0.5),
               ),
-              padding: const EdgeInsets.symmetric(vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
             ),
-            child: Text(strings.cancel),
+            child: _compactLabel(strings.cancel),
           ),
         ),
-        const SizedBox(width: 12),
-
-        // Pause / Resume button
-        Expanded(
-          flex: 3,
-          child: OutlinedButton.icon(
-            onPressed: () async {
-              if (isPaused) {
-                await controller.resumeTransfer();
-              } else {
-                await controller.pauseTransfer();
-              }
-            },
-            icon: Icon(
-              isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
-              size: 18,
-            ),
-            label: Text(
-              isPaused ? strings.resume : strings.pause,
-            ),
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 12),
+        if (canPause) ...[
+          const SizedBox(width: 8),
+          // Pause / Resume button
+          Expanded(
+            flex: 3,
+            child: OutlinedButton.icon(
+              onPressed: () async {
+                if (isPaused) {
+                  await controller.resumeTransfer();
+                } else {
+                  await controller.pauseTransfer();
+                }
+              },
+              icon: Icon(
+                isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                size: 18,
+              ),
+              label: _compactLabel(
+                isPaused ? strings.resume : strings.pause,
+              ),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+              ),
             ),
           ),
-        ),
+        ],
         if (session.isSender) ...[
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
           // Add Files button (sender only)
           Expanded(
             flex: 4,
             child: ElevatedButton.icon(
               onPressed: () => _openPicker(context),
               icon: const Icon(Icons.add_rounded, size: 18),
-              label: Text(strings.addFiles),
+              label: _compactLabel(strings.addFiles),
               style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
               ),
             ),
           ),
@@ -575,23 +728,15 @@ class _BottomAction extends StatelessWidget {
       return bar([
         Expanded(
           child: ElevatedButton(
-            onPressed: () async {
-              await controller.sendToDevice(session.peerDevice);
-            },
-            child: Text(strings.retry),
+            onPressed: () => onRetryPressed(retryableFiles),
+            child: _compactLabel(strings.retry),
           ),
         ),
         const SizedBox(width: 12),
         Expanded(
           child: OutlinedButton(
-            onPressed: () async {
-              await controller.finishActiveScreenSession();
-              if (context.mounted) {
-                final nav = Navigator.of(context);
-                if (nav.canPop()) nav.pop();
-              }
-            },
-            child: Text(strings.done),
+            onPressed: onDonePressed,
+            child: _compactLabel(strings.done),
           ),
         ),
       ]);
@@ -606,11 +751,11 @@ class _BottomAction extends StatelessWidget {
         child: ElevatedButton.icon(
           onPressed: () => _openPicker(context),
           icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
-          label: Text(
+          label: _compactLabel(
             session.isSender ? strings.sendMore : strings.sendFiles,
           ),
           style: ElevatedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
           ),
         ),
       ),
@@ -621,11 +766,11 @@ class _BottomAction extends StatelessWidget {
         Expanded(
           flex: 4,
           child: OutlinedButton.icon(
-            onPressed: () => _openReceivedFolder(context),
+            onPressed: () => _openReceivedFolder(),
             icon: const Icon(Icons.folder_open_rounded, size: 18),
-            label: Text(strings.openFolder),
+            label: _compactLabel(strings.openFolder),
             style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 13),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 13),
             ),
           ),
         ),
@@ -636,32 +781,25 @@ class _BottomAction extends StatelessWidget {
       Expanded(
         flex: 3,
         child: OutlinedButton(
-          onPressed: () async {
-            await controller.finishActiveScreenSession();
-            if (context.mounted) {
-              final nav = Navigator.of(context);
-              if (nav.canPop()) nav.pop();
-            }
-          },
+          onPressed: onDonePressed,
           style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 13),
           ),
-          child: Text(strings.done),
+          child: _compactLabel(strings.done),
         ),
       ),
     ]);
   }
 
-  void _openReceivedFolder(BuildContext context) {
-    final paths = session.fileLocalPaths.values.toList();
+  Future<void> _openReceivedFolder() async {
+    final paths =
+        session.fileLocalPaths.values.where((p) => p.isNotEmpty).toList();
     final target = paths.isNotEmpty
         ? paths.first
-        : (session.manifest.files.isNotEmpty
-            ? session.manifest.files.first.name
-            : '');
+        : await controller.storageService.getSaveDirectory();
     if (target.isEmpty) return;
     try {
-      FileOpenerService.openContainingFolder(target);
+      await FileOpenerService.openContainingFolder(target);
     } catch (e) {
       AppLogger.info('Could not open folder: $e');
     }
@@ -769,14 +907,23 @@ class _FolderRow extends StatelessWidget {
                 ),
               ),
               if (statusLabel.isNotEmpty)
-                Text(
-                  statusLabel,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: statusColor,
-                  ),
-                ),
+                (statusLabel.endsWith('%')
+                    ? UnitText(
+                        statusLabel,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: statusColor,
+                        ),
+                      )
+                    : Text(
+                        statusLabel,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: statusColor,
+                        ),
+                      )),
             ],
           ),
         ),
@@ -793,7 +940,7 @@ class _FolderRow extends StatelessWidget {
   }
 }
 
-class _FileRow extends StatelessWidget {
+class _FileRow extends StatefulWidget {
   final FileMetadata file;
   final FileTransferStatus status;
   final double progress;
@@ -812,6 +959,11 @@ class _FileRow extends StatelessWidget {
     required this.strings,
   });
 
+  @override
+  State<_FileRow> createState() => _FileRowState();
+}
+
+class _FileRowState extends State<_FileRow> {
   static const _imageExtensions = {
     'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'heic', 'avif',
   };
@@ -824,10 +976,50 @@ class _FileRow extends StatelessWidget {
     'mp3', 'aac', 'ogg', 'm4a', 'flac', 'opus', 'wav',
   };
 
+  bool _fileExists = false;
+  String? _checkedPath;
+  FileTransferStatus? _checkedStatus;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshFileExists();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FileRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.localPath != widget.localPath ||
+        oldWidget.status != widget.status) {
+      _refreshFileExists();
+    }
+  }
+
+  void _refreshFileExists() {
+    final path = widget.localPath;
+    if (path == null || path.isEmpty) {
+      if (_fileExists || _checkedPath != path) {
+        _checkedPath = path;
+        _checkedStatus = widget.status;
+        _fileExists = false;
+      }
+      return;
+    }
+    if (_checkedPath == path && _checkedStatus == widget.status) return;
+    _checkedPath = path;
+    _checkedStatus = widget.status;
+    File(path).exists().then((exists) {
+      if (!mounted || _checkedPath != path) return;
+      if (exists != _fileExists) {
+        setState(() => _fileExists = exists);
+      }
+    }).catchError((_) {});
+  }
+
   String get _ext {
-    final dot = file.name.lastIndexOf('.');
-    if (dot < 0 || dot == file.name.length - 1) return '';
-    return file.name.substring(dot + 1).toLowerCase();
+    final dot = widget.file.name.lastIndexOf('.');
+    if (dot < 0 || dot == widget.file.name.length - 1) return '';
+    return widget.file.name.substring(dot + 1).toLowerCase();
   }
 
   bool get _isImage => _imageExtensions.contains(_ext);
@@ -864,13 +1056,8 @@ class _FileRow extends StatelessWidget {
 
   /// A 40 dp preview: the real picture when we have it, a type icon otherwise.
   Widget _preview(BuildContext context) {
-    final path = localPath;
-    final showImage = _isImage &&
-        path != null &&
-        path.isNotEmpty &&
-        File(path).existsSync();
-
-    if (showImage) {
+    final path = widget.localPath;
+    if (_isImage && _fileExists && path != null && path.isNotEmpty) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: Image.file(
@@ -902,18 +1089,13 @@ class _FileRow extends StatelessWidget {
     );
   }
 
-  bool get _canOpen {
-    final path = localPath;
-    return path != null && path.isNotEmpty && File(path).existsSync();
-  }
-
   void _open(BuildContext context) {
-    final path = localPath;
+    final path = widget.localPath;
     if (path == null || path.isEmpty) return;
     FileOpenerService.openFileWithFeedback(
       context,
       path,
-      strings: strings,
+      strings: widget.strings,
     ).catchError((Object e) {
       AppLogger.info('Could not open $path: $e');
       return FileOpenStatus.fileNotFound;
@@ -924,12 +1106,14 @@ class _FileRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final muted = AppTheme.textSecondaryOf(context);
     final primary = AppTheme.primaryOf(context);
+    final strings = widget.strings;
+    final status = widget.status;
 
     late final String label;
     late final Color color;
     switch (status) {
       case FileTransferStatus.transferring:
-        label = '${(progress * 100).round()}%';
+        label = '${(widget.progress * 100).round()}%';
         color = primary;
       case FileTransferStatus.verifying:
         label = strings.checking;
@@ -951,16 +1135,17 @@ class _FileRow extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: _canOpen ? () => _open(context) : null,
+        onTap: _fileExists ? () => _open(context) : null,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           decoration: BoxDecoration(
-            border: last
+            border: widget.last
                 ? null
                 : Border(
                     bottom: BorderSide(
-                      color:
-                          isDark ? AppTheme.darkDivider : AppTheme.dividerLight,
+                      color: widget.isDark
+                          ? AppTheme.darkDivider
+                          : AppTheme.dividerLight,
                     ),
                   ),
           ),
@@ -976,7 +1161,7 @@ class _FileRow extends StatelessWidget {
                     Directionality(
                       textDirection: TextDirection.ltr,
                       child: Text(
-                        file.name,
+                        widget.file.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -987,7 +1172,7 @@ class _FileRow extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     UnitText(
-                      FormatUtils.formatBytes(file.size),
+                      FormatUtils.formatBytes(widget.file.size),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 13, color: muted),
@@ -1007,17 +1192,25 @@ class _FileRow extends StatelessWidget {
                     ),
                     const SizedBox(width: 4),
                   ],
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: (status == FileTransferStatus.transferring ||
-                              status == FileTransferStatus.completed)
-                          ? FontWeight.w600
-                          : FontWeight.w400,
-                      color: color,
-                    ),
-                  ),
+                  status == FileTransferStatus.transferring
+                      ? UnitText(
+                          label,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: color,
+                          ),
+                        )
+                      : Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: status == FileTransferStatus.completed
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: color,
+                          ),
+                        ),
                 ],
               ),
             ],

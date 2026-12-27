@@ -186,11 +186,15 @@ class AppSectionTitle extends StatelessWidget {
               ),
             )
           else ...[
-            Text(
-              text,
-              style: theme.textTheme.labelMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-                fontSize: 13,
+            Flexible(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -505,11 +509,16 @@ class AppRow extends StatelessWidget {
           ] else if (trailingText != null) ...[
             const SizedBox(width: 8),
             Flexible(
-              child: Text(
-                trailingText!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 13, color: trailingColor ?? muted),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width * 0.42,
+                ),
+                child: Text(
+                  trailingText!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, color: trailingColor ?? muted),
+                ),
               ),
             ),
           ],
@@ -777,24 +786,36 @@ class AppActionTile extends StatelessWidget {
                     else
                       Icon(icon, size: 34, color: foreground),
                     const SizedBox(height: 14),
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: fontSize,
-                        fontWeight: FontWeight.w700,
-                        color: foreground,
-                        height: 1.25,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: fontSize,
+                            fontWeight: FontWeight.w700,
+                            color: foreground,
+                            height: 1.25,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 )
-              : Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: fontSize,
-                    fontWeight: FontWeight.w700,
-                    color: foreground,
-                    height: 1.25,
+              : FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w700,
+                      color: foreground,
+                      height: 1.25,
+                    ),
                   ),
                 ),
         ),

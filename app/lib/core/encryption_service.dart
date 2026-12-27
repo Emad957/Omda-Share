@@ -3,6 +3,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as std_crypto;
 import 'package:cryptography/cryptography.dart';
+import '../../domain/models/protocol_packet.dart';
 import 'crypto_pool.dart';
 import 'native_crypto.dart';
 
@@ -74,7 +75,7 @@ class EncryptionService {
       nonce: utf8.encode(sessionId),
     );
 
-    if (useWorkerPool) {
+    if (useWorkerPool && !await NativeCrypto.isAvailable()) {
       // Start the workers now so the first chunk does not wait for start-up.
       CryptoPool.instance.warmUp();
     }
@@ -143,6 +144,52 @@ class EncryptionService {
     }
     return await Isolate.run(
       () => encryptWorkerTopLevel([plaintext, keyBytes, sequenceNumber, isSender]),
+    );
+  }
+
+  /// Encrypts a chunk and returns the finished wire frame directly.
+  /// On Android with native ChaCha20, writes `[nonce][ciphertext+tag]` straight
+  /// into the frame buffer to eliminate an intermediate 1 MB copy per chunk.
+  static Future<Uint8List> encryptChunkFrame({
+    required String fileId,
+    required int offset,
+    required Uint8List plaintext,
+    required SecretKey secretKey,
+    required int sequenceNumber,
+    required bool isSender,
+  }) async {
+    if (plaintext.length >= 64 * 1024 && await NativeCrypto.isAvailable()) {
+      final keyBytes = await _bytesOf(secretKey);
+      final nonce = Uint8List(12);
+      final bd = ByteData.sublistView(nonce);
+      bd.setUint64(0, sequenceNumber, Endian.big);
+      bd.setUint32(8, isSender ? 0x01 : 0x02, Endian.big);
+      final keyTyped =
+          keyBytes is Uint8List ? keyBytes : Uint8List.fromList(keyBytes);
+      final body = await NativeCrypto.encrypt(
+        key: keyTyped,
+        nonce: nonce,
+        plaintext: plaintext,
+      );
+      if (body != null) {
+        return ProtocolPacket.encodeEncryptedChunkFrameParts(
+          fileId: fileId,
+          offset: offset,
+          nonce: nonce,
+          ciphertextAndTag: body,
+        );
+      }
+    }
+    final encryptedBytes = await encryptPayload(
+      plaintext: plaintext,
+      secretKey: secretKey,
+      sequenceNumber: sequenceNumber,
+      isSender: isSender,
+    );
+    return ProtocolPacket.encodeEncryptedChunkFrame(
+      fileId: fileId,
+      offset: offset,
+      encryptedData: encryptedBytes,
     );
   }
 

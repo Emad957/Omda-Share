@@ -20,7 +20,7 @@ class Smart5GhzUpgradeDialog {
     required DeviceInfo peer,
     required VoidCallback onNavigateToTransfer,
   }) async {
-    if (_isPresenting) return;
+    if (_isPresenting || controller.selectedFiles.isEmpty) return;
     _isPresenting = true;
     try {
       final shouldOffer = await controller.shouldOffer5GhzUpgrade(peer);
@@ -177,9 +177,12 @@ class _UpgradePromptDialog extends StatefulWidget {
 
 class _UpgradePromptDialogState extends State<_UpgradePromptDialog> {
   bool _upgrading = false;
+  bool _actionTaken = false;
   String _statusText = '';
 
   Future<void> _startUpgrade() async {
+    if (_actionTaken) return;
+    _actionTaken = true;
     final s = widget.strings;
     setState(() {
       _upgrading = true;
@@ -271,7 +274,11 @@ class _UpgradePromptDialogState extends State<_UpgradePromptDialog> {
               ),
             ),
             IconButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: () {
+                if (_actionTaken) return;
+                _actionTaken = true;
+                Navigator.pop(context);
+              },
               icon: const Icon(Icons.close_rounded, size: 20),
               tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
               padding: EdgeInsets.zero,
@@ -288,15 +295,21 @@ class _UpgradePromptDialogState extends State<_UpgradePromptDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () {
+              if (_actionTaken) return;
+              _actionTaken = true;
+              Navigator.pop(context, false);
+            },
             child: Text(s.continueNormally),
           ),
           ElevatedButton.icon(
             onPressed: () {
+              if (_actionTaken) return;
               // On mobile-to-mobile, upgrading via Receive QR + Send Scanner is
               // the most reliable path to lock in a true 5 GHz Wi-Fi Direct group.
               if ((Platform.isAndroid || Platform.isIOS) &&
                   widget.onUseQr != null) {
+                _actionTaken = true;
                 widget.onUseQr!();
               } else {
                 _startUpgrade();

@@ -39,6 +39,14 @@ class SpeedCalculator {
   /// Records a new byte snapshot at the current or specified [time].
   void recordBytes(int totalBytes, [DateTime? time]) {
     final now = time ?? DateTime.now();
+    if (_samples.isNotEmpty) {
+      final counterRewound = totalBytes < _lastTotalBytes;
+      final staleGap = now.difference(_samples.last.time) > windowDuration * 2;
+      if (counterRewound || staleGap) {
+        _samples.clear();
+        _smoothedSpeed = 0.0;
+      }
+    }
     _lastTotalBytes = totalBytes;
 
     _samples.add(SpeedSample(now, totalBytes));
@@ -62,11 +70,18 @@ class SpeedCalculator {
     if (elapsedMs < 100) return; // Too short to produce stable rate
 
     final bytesDelta = newest.totalBytes - oldest.totalBytes;
-    if (bytesDelta < 0) return; // Counter reset or rewound
+    if (bytesDelta < 0) {
+      _samples
+        ..clear()
+        ..add(newest);
+      _smoothedSpeed = 0.0;
+      return;
+    }
 
     final rawSpeed = (bytesDelta / elapsedMs) * 1000.0;
+    if (!rawSpeed.isFinite || rawSpeed < 0) return;
 
-    if (_smoothedSpeed <= 0.0) {
+    if (!_smoothedSpeed.isFinite || _smoothedSpeed <= 0.0) {
       _smoothedSpeed = rawSpeed;
     } else {
       // Exponential Moving Average
@@ -76,10 +91,14 @@ class SpeedCalculator {
 
   /// Calculates estimated time remaining in seconds for the given [remainingBytes].
   int calculateEtaSeconds(int remainingBytes) {
-    if (_smoothedSpeed <= 1024 || remainingBytes <= 0) {
+    if (!_smoothedSpeed.isFinite || _smoothedSpeed <= 1024 || remainingBytes <= 0) {
       return 0;
     }
-    final eta = (remainingBytes / _smoothedSpeed).ceil();
+    final rawEta = remainingBytes / _smoothedSpeed;
+    if (!rawEta.isFinite || rawEta <= 0) {
+      return 0;
+    }
+    final eta = rawEta.ceil();
     return math.max(0, eta);
   }
 }

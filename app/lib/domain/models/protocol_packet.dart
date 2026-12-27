@@ -46,6 +46,19 @@ enum PacketType {
 class ProtocolPacket {
   static const int magicByte = 0x53; // 'S' for OmdaShare
   static const int headerSize = 6; // magic(1) + type(1) + length(4)
+  static const int maxPayloadBytes = 16 * 1024 * 1024; // 16 MB safety cap
+
+  static Uint8List _encodeValidatedFileId(String fileId) {
+    final fileIdBytes = utf8.encode(fileId);
+    if (fileIdBytes.length > 255) {
+      throw ArgumentError.value(
+        fileId,
+        'fileId',
+        'UTF-8 length ${fileIdBytes.length} exceeds 255-byte protocol limit',
+      );
+    }
+    return Uint8List.fromList(fileIdBytes);
+  }
 
   final PacketType type;
   final Uint8List payload;
@@ -91,7 +104,7 @@ class ProtocolPacket {
     required int offset,
     required Uint8List chunkData,
   }) {
-    final fileIdBytes = utf8.encode(fileId);
+    final fileIdBytes = _encodeValidatedFileId(fileId);
     final headerLen = 1 + fileIdBytes.length + 8 + 4;
     final payload = Uint8List(headerLen + chunkData.length);
     final bd = ByteData.sublistView(payload);
@@ -118,7 +131,7 @@ class ProtocolPacket {
     required int offset,
     required Uint8List encryptedData,
   }) {
-    final fileIdBytes = utf8.encode(fileId);
+    final fileIdBytes = _encodeValidatedFileId(fileId);
     final headerLen = 1 + fileIdBytes.length + 8;
     final payload = Uint8List(headerLen + encryptedData.length);
     final bd = ByteData.sublistView(payload);
@@ -145,7 +158,7 @@ class ProtocolPacket {
     required int offset,
     required Uint8List encryptedData,
   }) {
-    final fileIdBytes = utf8.encode(fileId);
+    final fileIdBytes = _encodeValidatedFileId(fileId);
     final payloadLen = 1 + fileIdBytes.length + 8 + encryptedData.length;
     final frame = Uint8List(headerSize + payloadLen);
     final bd = ByteData.sublistView(frame);
@@ -165,13 +178,45 @@ class ProtocolPacket {
     return frame;
   }
 
+  /// Builds the finished ENCRYPTED_CHUNK_DATA frame directly from separate
+  /// [nonce] and [ciphertextAndTag] slices so callers avoid concatenating into
+  /// an intermediate 1 MB buffer before framing.
+  static Uint8List encodeEncryptedChunkFrameParts({
+    required String fileId,
+    required int offset,
+    required Uint8List nonce,
+    required Uint8List ciphertextAndTag,
+  }) {
+    final fileIdBytes = _encodeValidatedFileId(fileId);
+    final payloadLen =
+        1 + fileIdBytes.length + 8 + nonce.length + ciphertextAndTag.length;
+    final frame = Uint8List(headerSize + payloadLen);
+    final bd = ByteData.sublistView(frame);
+
+    bd.setUint8(0, magicByte);
+    bd.setUint8(1, PacketType.encryptedChunkData.code);
+    bd.setUint32(2, payloadLen, Endian.big);
+
+    var pos = headerSize;
+    frame[pos] = fileIdBytes.length;
+    pos += 1;
+    frame.setRange(pos, pos + fileIdBytes.length, fileIdBytes);
+    pos += fileIdBytes.length;
+    bd.setUint64(pos, offset, Endian.big);
+    pos += 8;
+    frame.setRange(pos, pos + nonce.length, nonce);
+    pos += nonce.length;
+    frame.setRange(pos, pos + ciphertextAndTag.length, ciphertextAndTag);
+    return frame;
+  }
+
   /// Same, for the unencrypted CHUNK_DATA frame.
   static Uint8List encodeChunkFrame({
     required String fileId,
     required int offset,
     required Uint8List chunkData,
   }) {
-    final fileIdBytes = utf8.encode(fileId);
+    final fileIdBytes = _encodeValidatedFileId(fileId);
     final payloadLen = 1 + fileIdBytes.length + 8 + 4 + chunkData.length;
     final frame = Uint8List(headerSize + payloadLen);
     final bd = ByteData.sublistView(frame);
@@ -195,15 +240,31 @@ class ProtocolPacket {
 
   /// Decodes a CHUNK_DATA payload
   static ChunkPayload decodeChunkPayload(Uint8List payload) {
+    if (payload.isEmpty) {
+      throw const FormatException('Empty CHUNK_DATA payload');
+    }
     final bd = ByteData.sublistView(payload);
     final fileIdLen = bd.getUint8(0);
-    final fileId = utf8.decode(payload.sublist(1, 1 + fileIdLen));
-
     final offsetPos = 1 + fileIdLen;
-    final offset = bd.getUint64(offsetPos, Endian.big);
-    final chunkLen = bd.getUint32(offsetPos + 8, Endian.big);
-
     final headerLen = offsetPos + 12;
+    if (payload.length < headerLen) {
+      throw FormatException(
+        'Truncated CHUNK_DATA header: ${payload.length} < $headerLen',
+      );
+    }
+
+    final fileId = utf8.decode(payload.sublist(1, offsetPos));
+    final offset = bd.getUint64(offsetPos, Endian.big);
+    if (offset < 0) {
+      throw const FormatException('Invalid negative CHUNK_DATA offset');
+    }
+    final chunkLen = bd.getUint32(offsetPos + 8, Endian.big);
+    if (headerLen + chunkLen > payload.length) {
+      throw FormatException(
+        'CHUNK_DATA length out of bounds: ${headerLen + chunkLen} > ${payload.length}',
+      );
+    }
+
     final chunkData = Uint8List.sublistView(payload, headerLen, headerLen + chunkLen);
 
     return ChunkPayload(
@@ -215,14 +276,27 @@ class ProtocolPacket {
 
   /// Decodes an ENCRYPTED_CHUNK_DATA payload
   static EncryptedChunkPayload decodeEncryptedChunkPayload(Uint8List payload) {
+    if (payload.isEmpty) {
+      throw const FormatException('Empty ENCRYPTED_CHUNK_DATA payload');
+    }
     final bd = ByteData.sublistView(payload);
     final fileIdLen = bd.getUint8(0);
-    final fileId = utf8.decode(payload.sublist(1, 1 + fileIdLen));
-
     final offsetPos = 1 + fileIdLen;
-    final offset = bd.getUint64(offsetPos, Endian.big);
-
     final headerLen = offsetPos + 8;
+    if (payload.length < headerLen) {
+      throw FormatException(
+        'Truncated ENCRYPTED_CHUNK_DATA header: ${payload.length} < $headerLen',
+      );
+    }
+
+    final fileId = utf8.decode(payload.sublist(1, offsetPos));
+    final offset = bd.getUint64(offsetPos, Endian.big);
+    if (offset < 0) {
+      throw const FormatException(
+        'Invalid negative ENCRYPTED_CHUNK_DATA offset',
+      );
+    }
+
     final encryptedData = Uint8List.sublistView(payload, headerLen);
 
     return EncryptedChunkPayload(
@@ -330,21 +404,26 @@ class PacketStreamDecoder {
         continue;
       }
 
+      final type = PacketType.fromCode(_buffer[_start + 1]);
       final payloadLen = bd.getUint32(_start + 2, Endian.big);
+      if (type == null || payloadLen > ProtocolPacket.maxPayloadBytes) {
+        // Invalid type or absurd length means this 0x53 was not a real frame
+        // header; skip 1 byte and keep resynchronizing instead of stalling/OOM.
+        _start += 1;
+        continue;
+      }
+
       final totalPacketSize = ProtocolPacket.headerSize + payloadLen;
       if (available < totalPacketSize) break;
 
-      final type = PacketType.fromCode(_buffer[_start + 1]);
-      if (type != null) {
-        final payload = Uint8List.fromList(
-          Uint8List.sublistView(
-            _buffer,
-            _start + ProtocolPacket.headerSize,
-            _start + totalPacketSize,
-          ),
-        );
-        packets.add(ProtocolPacket(type: type, payload: payload));
-      }
+      final payload = Uint8List.fromList(
+        Uint8List.sublistView(
+          _buffer,
+          _start + ProtocolPacket.headerSize,
+          _start + totalPacketSize,
+        ),
+      );
+      packets.add(ProtocolPacket(type: type, payload: payload));
       _start += totalPacketSize;
     }
 

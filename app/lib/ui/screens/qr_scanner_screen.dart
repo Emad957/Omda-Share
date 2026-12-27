@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -31,8 +32,12 @@ class QrScannerScreen extends StatefulWidget {
     this.returnPayloadOnly = false,
   });
 
-  /// Parses a raw QR JSON string if it matches a supported OmdaShare payload type.
+  /// Parses a raw QR string — supports both standard Wi-Fi QR codes
+  /// (`WIFI:T:WPA;S:...;P:...;;`) and OmdaShare JSON payloads.
   static Map<String, dynamic>? tryParseQrPayload(String raw) {
+    final wifiPayload = HotspotConnector.parseWifiQrPayload(raw);
+    if (wifiPayload != null) return wifiPayload;
+
     try {
       final data = jsonDecode(raw.trim()) as Map<String, dynamic>;
       final type = data['type']?.toString();
@@ -51,24 +56,27 @@ class QrScannerScreen extends StatefulWidget {
     String path,
   ) async {
     final bytes = await File(path).readAsBytes();
-    final decodedImg = img.decodeImage(bytes);
-    if (decodedImg == null) return null;
+    final rawText = await Isolate.run<String?>(() {
+      final decodedImg = img.decodeImage(bytes);
+      if (decodedImg == null) return null;
 
-    final rgba = decodedImg.convert(numChannels: 4);
-    final pixels = Int32List(rgba.width * rgba.height);
-    final rawBytes = rgba.toUint8List();
-    for (int i = 0, p = 0; i < pixels.length; i++, p += 4) {
-      final r = rawBytes[p];
-      final g = rawBytes[p + 1];
-      final b = rawBytes[p + 2];
-      final a = rawBytes[p + 3];
-      pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
-    }
+      final rgba = decodedImg.convert(numChannels: 4);
+      final pixels = Int32List(rgba.width * rgba.height);
+      final rawBytes = rgba.toUint8List();
+      for (int i = 0, p = 0; i < pixels.length; i++, p += 4) {
+        final r = rawBytes[p];
+        final g = rawBytes[p + 1];
+        final b = rawBytes[p + 2];
+        final a = rawBytes[p + 3];
+        pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+      }
 
-    final source = RGBLuminanceSource(rgba.width, rgba.height, pixels);
-    final bitmap = BinaryBitmap(HybridBinarizer(source));
-    final result = QRCodeReader().decode(bitmap);
-    return tryParseQrPayload(result.text);
+      final source = RGBLuminanceSource(rgba.width, rgba.height, pixels);
+      final bitmap = BinaryBitmap(HybridBinarizer(source));
+      return QRCodeReader().decode(bitmap).text;
+    });
+    if (rawText == null) return null;
+    return tryParseQrPayload(rawText);
   }
 
   @override

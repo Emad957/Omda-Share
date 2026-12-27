@@ -111,99 +111,118 @@ class _ClipboardBeamSheetState extends State<ClipboardBeamSheet> {
 
     return SafeArea(
       top: false,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(24, 24, 24, 24 + bottomInset),
-        child: ListenableBuilder(
-          listenable: widget.controller,
-          builder: (context, _) {
-            final peers = widget.targetPeer != null
-                ? <DeviceInfo>[widget.targetPeer!]
-                : widget.controller.discoveredPeers;
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+        ),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(24, 24, 24, 24 + bottomInset),
+          child: ListenableBuilder(
+            listenable: widget.controller,
+            builder: (context, _) {
+              final peers = widget.targetPeer != null
+                  ? <DeviceInfo>[widget.targetPeer!]
+                  : widget.controller.discoveredPeers;
 
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        strings.clipboardShare,
-                        style: theme.textTheme.titleLarge,
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          strings.clipboardShare,
+                          style: theme.textTheme.titleLarge,
+                        ),
                       ),
-                    ),
-                    TextButton.icon(
-                      onPressed: () async {
-                        final data = await Clipboard.getData(Clipboard.kTextPlain);
-                        final txt = data?.text;
-                        if (txt != null && txt.isNotEmpty) {
-                          _textController.text = txt;
-                        }
-                      },
-                      icon: const Icon(Icons.paste_rounded, size: 17),
-                      label: Text(strings.paste),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _textController,
-                  minLines: 2,
-                  maxLines: 5,
-                  decoration: InputDecoration(
-                    hintText: strings.clipboardInputHint,
+                      TextButton.icon(
+                        onPressed: () async {
+                          try {
+                            final data =
+                                await Clipboard.getData(Clipboard.kTextPlain);
+                            if (!mounted) return;
+                            final txt = data?.text;
+                            if (txt != null && txt.isNotEmpty) {
+                              _textController.text = txt;
+                            }
+                          } catch (_) {}
+                        },
+                        icon: const Icon(Icons.paste_rounded, size: 17),
+                        label: Text(strings.paste),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(height: 16),
-                AppSectionTitle(strings.sendToNearbyDevice),
-                if (peers.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      strings.searchingPeers,
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  )
-                else
-                  AppCard(
-                    padding: EdgeInsets.zero,
-                    clip: true,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var i = 0; i < peers.length; i++)
-                          AppRow(
-                            last: i == peers.length - 1,
-                            leading: AppAvatar(
-                              child: DeviceSvgIcon(
-                                deviceType: peers[i].deviceType,
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          TextField(
+                            controller: _textController,
+                            minLines: 2,
+                            maxLines: 5,
+                            decoration: InputDecoration(
+                              hintText: strings.clipboardInputHint,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          AppSectionTitle(strings.sendToNearbyDevice),
+                          if (peers.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              child: Text(
+                                strings.searchingPeers,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            )
+                          else
+                            AppCard(
+                              padding: EdgeInsets.zero,
+                              clip: true,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  for (var i = 0; i < peers.length; i++)
+                                    AppRow(
+                                      last: i == peers.length - 1,
+                                      leading: AppAvatar(
+                                        child: DeviceSvgIcon(
+                                          deviceType: peers[i].deviceType,
+                                        ),
+                                      ),
+                                      title: peers[i].name,
+                                      trailing: _sendingPeerId == peers[i].id
+                                          ? const SizedBox(
+                                              width: 18,
+                                              height: 18,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: AppTheme.primaryColor,
+                                              ),
+                                            )
+                                          : const Icon(
+                                              Icons.send_rounded,
+                                              size: 18,
+                                              color: AppTheme.primaryColor,
+                                            ),
+                                      onTap: _sendingPeerId != null
+                                          ? null
+                                          : () => _sendTo(peers[i]),
+                                    ),
+                                ],
                               ),
                             ),
-                            title: peers[i].name,
-                            trailing: _sendingPeerId == peers[i].id
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: AppTheme.primaryColor,
-                                    ),
-                                  )
-                                : const Icon(
-                                    Icons.send_rounded,
-                                    size: 18,
-                                    color: AppTheme.primaryColor,
-                                  ),
-                            onTap: _sendingPeerId != null
-                                ? null
-                                : () => _sendTo(peers[i]),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );

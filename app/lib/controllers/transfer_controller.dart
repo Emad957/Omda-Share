@@ -21,7 +21,6 @@ import '../main.dart';
 import '../services/device_info_service.dart';
 import '../services/history_service.dart';
 import '../services/notification_service.dart';
-import '../domain/models/wifi_band_info.dart';
 import '../services/permission_service.dart';
 import '../services/settings_service.dart';
 import '../services/storage_service.dart';
@@ -30,6 +29,7 @@ import '../services/windows_hotspot_service.dart';
 import '../transports/lan/hotspot_connector.dart';
 import '../transports/lan/lan_discovery_service.dart';
 import '../transports/lan/lan_transport.dart';
+import '../domain/models/wifi_band_info.dart';
 import '../transports/lan/network_interface_helper.dart';
 import '../ui/dialogs/inbound_approval_dialog.dart';
 import '../ui/screens/paired_session_screen.dart';
@@ -101,7 +101,19 @@ class TransferController extends ChangeNotifier {
   bool _pairApprovalOpen = false;
   final Set<String> _terminalRecordedSessions = {};
   final Set<String> _bandRefreshedSessions = {};
+  final Set<String> _dismissedSessionIds = {};
   final Set<String> _unsupportedFiveGhzPeers = {};
+  Timer? _queuedDispatchTimer;
+
+  static const int _maxTrackedSessionIds = 200;
+
+  bool _rememberSession(Set<String> set, String sessionId) {
+    final added = set.add(sessionId);
+    while (set.length > _maxTrackedSessionIds) {
+      set.remove(set.first);
+    }
+    return added;
+  }
 
   DeviceInfo? get pairedPeer => _pairedPeer;
   bool get isInPairedSession => _pairedPeer != null;
@@ -248,16 +260,26 @@ class TransferController extends ChangeNotifier {
   WifiBandInfo? get wifiBandInfo => _wifiBandInfo;
   bool get is24GhzWarning => _wifiBandInfo != null && !_wifiBandInfo!.is5Ghz && _wifiBandInfo!.band == '2.4GHz';
 
-  final List<FileMetadata> _queuedFiles = [];
-  List<FileMetadata> get queuedFiles => List.unmodifiable(_queuedFiles);
+  final List<({DeviceInfo? target, List<FileMetadata> files})> _queuedTransfers = [];
+  List<FileMetadata> get queuedFiles =>
+      List.unmodifiable(_queuedTransfers.expand((e) => e.files));
 
-  void queueFilesForActivePeer(List<FileMetadata> files) {
-    _queuedFiles.addAll(files);
+  void queueFilesForActivePeer(
+    List<FileMetadata> files, {
+    DeviceInfo? targetDevice,
+  }) {
+    if (files.isEmpty) return;
+    _queuedTransfers.add((
+      target: targetDevice,
+      files: List<FileMetadata>.from(files),
+    ));
     notifyListeners();
   }
 
   void clearQueuedFiles() {
-    _queuedFiles.clear();
+    _queuedDispatchTimer?.cancel();
+    _queuedDispatchTimer = null;
+    _queuedTransfers.clear();
     notifyListeners();
   }
 
@@ -297,7 +319,10 @@ class TransferController extends ChangeNotifier {
           (id) => _transferManager?.hasStandbyConnection(id) ?? false;
 
       _sessionSub = _transferManager!.sessionStream.listen((session) {
-        _activeSession = session;
+        final isDismissed = _dismissedSessionIds.contains(session.sessionId);
+        if (!isDismissed) {
+          _activeSession = session;
+        }
         final s = AppStrings.fromLocale(
           settingsService.locale ??
               WidgetsBinding.instance.platformDispatcher.locale,
@@ -305,7 +330,13 @@ class TransferController extends ChangeNotifier {
 
         // Manage Android Foreground Service during transfers
         if (session.status == TransferStatus.transferring) {
-          if (_bandRefreshedSessions.add(session.sessionId)) {
+          if (isDismissed) return;
+          // If an inbound transfer actually arrived over the home Wi-Fi LAN
+          // instead of the P2P/Hotspot subnet, tear down the unused P2P group
+          // immediately so the Wi-Fi radio stops time-slicing between channels.
+          // Never tear down an active paired 5 GHz room's P2P group because a
+          // 3rd LAN peer initiated an inbound transfer.
+          if (_rememberSession(_bandRefreshedSessions, session.sessionId)) {
             unawaited(refreshPhysicalLinkInfo().catchError((_) {}));
             Future.delayed(const Duration(milliseconds: 1500), () {
               if (_activeSession?.sessionId == session.sessionId &&
@@ -315,9 +346,11 @@ class TransferController extends ChangeNotifier {
             });
           }
         } else if (session.status == TransferStatus.completed) {
-          if (_terminalRecordedSessions.add(session.sessionId)) {
+          if (_rememberSession(_terminalRecordedSessions, session.sessionId)) {
             _recordHistory(session);
-            _checkAndDispatchQueuedFiles(session.peerDevice);
+            if (!isDismissed) {
+              _checkAndDispatchQueuedFiles(session.peerDevice);
+            }
 
             // Native Windows / Desktop notification on completion
             final openFolder = session.fileLocalPaths.values.firstOrNull != null
@@ -334,7 +367,7 @@ class TransferController extends ChangeNotifier {
             );
           }
         } else if (session.status == TransferStatus.failed) {
-          if (_terminalRecordedSessions.add(session.sessionId)) {
+          if (_rememberSession(_terminalRecordedSessions, session.sessionId)) {
             _recordHistory(session);
 
             // Native Windows / Desktop notification on failure
@@ -346,12 +379,14 @@ class TransferController extends ChangeNotifier {
             );
           }
         } else if (session.status == TransferStatus.cancelled) {
-          if (_terminalRecordedSessions.add(session.sessionId)) {
+          if (_rememberSession(_terminalRecordedSessions, session.sessionId)) {
             _recordHistory(session);
           }
         }
 
-        notifyListeners();
+        if (!isDismissed) {
+          notifyListeners();
+        }
       });
 
       await _transferManager!.startListening();
@@ -392,45 +427,86 @@ class TransferController extends ChangeNotifier {
 
   Future<bool> _handleInboundApprovalPrompt(FileManifest manifest) async {
     AppLogger.info('Inbound approval required for manifest from ${manifest.senderDevice.name} (PIN: ${manifest.pairingCode})');
+    if (rootNavigatorKey.currentContext == null) {
+      AppLogger.warning('No active UI context to show InboundApprovalDialog; rejecting');
+      return false;
+    }
+
+    final displaced = _pendingApprovalCompleter;
+    if (displaced != null && !displaced.isCompleted) {
+      displaced.complete(false);
+    }
+
+    final completer = Completer<bool>();
     _pendingManifest = manifest;
     _pendingAvailableBytes = null;
-    _pendingApprovalCompleter = Completer<bool>();
+    _pendingApprovalCompleter = completer;
     try {
       final saveDir = await storageService.getSaveDirectory();
-      _pendingAvailableBytes = await SystemShareService.getAvailableStorageBytes(saveDir);
+      if (identical(_pendingApprovalCompleter, completer)) {
+        _pendingAvailableBytes = await SystemShareService.getAvailableStorageBytes(saveDir);
+      }
     } catch (_) {}
+    if (!identical(_pendingApprovalCompleter, completer) || completer.isCompleted) {
+      return false;
+    }
     notifyListeners();
 
     // Automatically surface dialog over whatever screen is currently active
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final context = rootNavigatorKey.currentContext;
-      if (context != null) {
-        InboundApprovalDialog.show(context, this, manifest);
+      if (!identical(_pendingApprovalCompleter, completer) || completer.isCompleted) {
+        return;
       }
+      final context = rootNavigatorKey.currentContext;
+      if (context == null) {
+        rejectPendingTransfer();
+        return;
+      }
+      InboundApprovalDialog.show(context, this, manifest).whenComplete(() {
+        if (identical(_pendingApprovalCompleter, completer) && !completer.isCompleted) {
+          rejectPendingTransfer();
+        }
+      });
     });
 
-    return _pendingApprovalCompleter!.future;
+    return completer.future;
   }
 
   void approvePendingTransfer({bool alwaysTrust = false}) {
-    if (_pendingManifest != null && alwaysTrust) {
-      settingsService.addTrustedDevice(_pendingManifest!.senderDevice.id);
+    final manifest = _pendingManifest;
+    final completer = _pendingApprovalCompleter;
+    if (manifest != null && alwaysTrust) {
+      settingsService.addTrustedDevice(manifest.senderDevice.id);
     }
     AppLogger.info('Transfer approved by user');
-    _pendingApprovalCompleter?.complete(true);
     _pendingApprovalCompleter = null;
     _pendingManifest = null;
     _pendingAvailableBytes = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(true);
+    }
     notifyListeners();
   }
 
   void rejectPendingTransfer() {
     AppLogger.info('Transfer rejected by user');
-    _pendingApprovalCompleter?.complete(false);
+    final completer = _pendingApprovalCompleter;
     _pendingApprovalCompleter = null;
     _pendingManifest = null;
     _pendingAvailableBytes = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
     notifyListeners();
+  }
+
+  bool get _hasLiveActiveSession {
+    final active = _activeSession;
+    return active != null &&
+        (active.status == TransferStatus.connecting ||
+            active.status == TransferStatus.waitingApproval ||
+            active.status == TransferStatus.transferring ||
+            active.status == TransferStatus.paused);
   }
 
   Future<bool> sendClipboardText(DeviceInfo targetDevice, String text) async {
@@ -503,21 +579,55 @@ class TransferController extends ChangeNotifier {
 
     final sw = Stopwatch()..start();
     Socket? socket;
+    StreamSubscription<Uint8List>? sub;
     try {
+      final pingSessionId = 'ping_${DateTime.now().millisecondsSinceEpoch}';
       socket = await Socket.connect(ip, port, timeout: const Duration(seconds: 4));
-      sw.stop();
-      final latencyMs = sw.elapsedMilliseconds;
-      AppLogger.info('TCP Socket connect to $ip:$port succeeded in ${latencyMs}ms');
+
+      final pongCompleter = Completer<bool>();
+      final decoder = PacketStreamDecoder();
+      sub = socket.listen(
+        (data) {
+          for (final pkt in decoder.feed(data)) {
+            if (pkt.type == PacketType.handshakeResponse) {
+              try {
+                final json = pkt.asJson;
+                if (json['isPong'] == true &&
+                    (json['sessionId'] == null ||
+                        json['sessionId'] == pingSessionId)) {
+                  if (!pongCompleter.isCompleted) pongCompleter.complete(true);
+                }
+              } catch (_) {}
+            }
+          }
+        },
+        onError: (_) {
+          if (!pongCompleter.isCompleted) pongCompleter.complete(false);
+        },
+        onDone: () {
+          if (!pongCompleter.isCompleted) pongCompleter.complete(false);
+        },
+      );
 
       final pingPacket = ProtocolPacket.fromJson(PacketType.handshakeRequest, {
-        'sessionId': 'ping_${DateTime.now().millisecondsSinceEpoch}',
+        'sessionId': pingSessionId,
         'senderDevice': myDevice?.toJson(),
         'isPing': true,
       });
 
       socket.add(pingPacket.toBytes());
       await socket.flush();
-      await socket.close();
+
+      final gotPong = await pongCompleter.future.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => false,
+      );
+      sw.stop();
+      final latencyMs = sw.elapsedMilliseconds;
+
+      if (!gotPong) {
+        throw TimeoutException('No pong response received from $ip:$port');
+      }
 
       AppLogger.info('Pairing probe successful with ${peer.name} ($ip:$port, ${latencyMs}ms)');
       return PairingResult(
@@ -528,12 +638,19 @@ class TransferController extends ChangeNotifier {
     } catch (e) {
       sw.stop();
       AppLogger.warning('Direct pairing probe failed to ${peer.name} at $ip:$port: $e. Probing Reverse Channel (VPN/Proxy bypass)...');
+      await sub?.cancel();
+      sub = null;
       try { socket?.destroy(); } catch (_) {}
+      socket = null;
 
-      if (_myDevice != null) {
+      if (_myDevice != null && _transferManager != null) {
         try {
           final pingSessionId = 'ping_rev_${DateTime.now().millisecondsSinceEpoch}';
           final revSw = Stopwatch()..start();
+          final pongFuture = _transferManager!.waitForPingPong(
+            pingSessionId,
+            timeout: const Duration(seconds: 4),
+          );
           final myIps = await NetworkInterfaceHelper.getLocalIPv4Addresses();
           final sig = ReverseConnectSignal(
             targetDeviceId: peer.id,
@@ -544,14 +661,16 @@ class TransferController extends ChangeNotifier {
             isPing: true,
           );
           await _discoveryService.sendReverseConnectSignal(sig, targetIps: peer.ipAddresses);
-          await Future.delayed(const Duration(milliseconds: 500));
+          final gotReversePong = await pongFuture;
           revSw.stop();
 
-          return PairingResult(
-            success: true,
-            message: 'Paired with ${peer.name} via Reverse LAN Channel!\n\nDirect inbound port $port was blocked on ${peer.name} (due to active VPN/Proxy or device firewall).\nOmdaShare will automatically transfer files over the Reverse Channel without issues.',
-            latencyMs: revSw.elapsedMilliseconds,
-          );
+          if (gotReversePong) {
+            return PairingResult(
+              success: true,
+              message: 'Paired with ${peer.name} via Reverse LAN Channel!\n\nDirect inbound port $port was blocked on ${peer.name} (due to active VPN/Proxy or device firewall).\nOmdaShare will automatically transfer files over the Reverse Channel without issues.',
+              latencyMs: revSw.elapsedMilliseconds,
+            );
+          }
         } catch (_) {}
       }
 
@@ -559,6 +678,9 @@ class TransferController extends ChangeNotifier {
         success: false,
         message: 'Could not connect to $ip:$port ($e).\n\nPossible reasons:\n1. Windows Defender Firewall blocking port $port on the target PC.\n2. Wi-Fi router has AP/Client isolation enabled.\n3. Target device is sleeping or app is in background.',
       );
+    } finally {
+      await sub?.cancel();
+      try { await socket?.close(); } catch (_) { socket?.destroy(); }
     }
   }
 
@@ -569,10 +691,10 @@ class TransferController extends ChangeNotifier {
 
     // Test 53318 (TCP Transfer)
     final sw1 = Stopwatch()..start();
+    Socket? tcpSocket;
     try {
-      final s = await Socket.connect(targetIp, AppConstants.defaultTransferPort, timeout: const Duration(seconds: 4));
+      tcpSocket = await Socket.connect(targetIp, AppConstants.defaultTransferPort, timeout: const Duration(seconds: 4));
       sw1.stop();
-      await s.close();
       results[AppConstants.defaultTransferPort] = PortTestResult(
         port: AppConstants.defaultTransferPort,
         service: 'TCP Transfer Port',
@@ -587,23 +709,27 @@ class TransferController extends ChangeNotifier {
         reachable: false,
         error: e.toString(),
       );
+    } finally {
+      try { await tcpSocket?.close(); } catch (_) { tcpSocket?.destroy(); }
     }
 
     // Test 53319 (Web Share HTTP)
     final sw2 = Stopwatch()..start();
+    HttpClient? client;
     try {
-      final client = HttpClient()
+      client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 4)
         ..findProxy = (uri) => 'DIRECT';
       final req = await client.getUrl(Uri.parse('http://$targetIp:${AppConstants.defaultWebSharePort}/ping'));
       final resp = await req.close();
       sw2.stop();
-      client.close();
+      final statusCode = resp.statusCode;
+      await resp.drain<void>();
 
       results[AppConstants.defaultWebSharePort] = PortTestResult(
         port: AppConstants.defaultWebSharePort,
         service: 'Web Share HTTP Port',
-        reachable: resp.statusCode == 200,
+        reachable: statusCode == 200,
         latencyMs: sw2.elapsedMilliseconds,
       );
     } catch (e) {
@@ -614,6 +740,8 @@ class TransferController extends ChangeNotifier {
         reachable: false,
         error: e.toString(),
       );
+    } finally {
+      client?.close(force: true);
     }
 
     AppLogger.info('Port test results for $targetIp: 53318=${results[53318]?.reachable}, 53319=${results[53319]?.reachable}');
@@ -655,8 +783,24 @@ class TransferController extends ChangeNotifier {
         supports5Ghz: _wifiBandInfo!.supports5Ghz,
         wifiBand: _normalizeBand(_wifiBandInfo!.band),
       );
+      _transferManager?.myDevice = _myDevice!;
       _discoveryService.updateLocalDevice(_myDevice!);
     }
+    notifyListeners();
+  }
+
+  /// Persists and immediately broadcasts an updated local device name.
+  Future<void> updateDeviceName(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return;
+    await deviceInfoService.updateCustomName(trimmed);
+    if (_myDevice != null) {
+      _myDevice = _myDevice!.copyWith(name: trimmed);
+    } else {
+      _myDevice = await deviceInfoService.getLocalDeviceInfo();
+    }
+    _transferManager?.myDevice = _myDevice!;
+    _discoveryService.updateLocalDevice(_myDevice!);
     notifyListeners();
   }
 
@@ -907,6 +1051,7 @@ class TransferController extends ChangeNotifier {
 
   Future<void> _proactiveStandbyConnect(DeviceInfo peer) async {
     if (_myDevice == null || _transferManager == null) return;
+    if (_transferManager!.hasActiveTransfer) return;
     if (_transferManager!.hasStandbyConnection(peer.id)) return;
     final peerHasDirectIp = peer.ipAddresses.any(
       (ip) => ip.startsWith('192.168.49.') || ip.startsWith('192.168.43.'),
@@ -942,8 +1087,13 @@ class TransferController extends ChangeNotifier {
           'deviceName': _myDevice!.name,
           'device': _myDevice!.toJson(),
         });
-        await conn.sendData(regPacket.toBytes());
-        await conn.flush();
+        try {
+          await conn.sendData(regPacket.toBytes());
+          await conn.flush();
+        } catch (_) {
+          await conn.close(force: true);
+          rethrow;
+        }
 
         // Pass to our inbound listener so we can receive transfers initiated by the peer over this socket
         _transferManager?.registerStandbyConnection(peer.id, conn);
@@ -970,21 +1120,58 @@ class TransferController extends ChangeNotifier {
       AppLogger.info(
         'Active transfer in progress; queueing ${files.length} files for ${targetDevice.name}',
       );
-      queueFilesForActivePeer(files);
+      queueFilesForActivePeer(files, targetDevice: targetDevice);
       return _activeSession;
     }
 
+    return _sendFilesNow(targetDevice, files);
+  }
+
+  Future<TransferSession?> _sendFilesNow(
+    DeviceInfo targetDevice,
+    List<FileMetadata> files,
+  ) async {
+    if (files.isEmpty || _transferManager == null) return null;
     try {
-      AppLogger.info('sendToDevice requested to ${targetDevice.name} with ${files.length} files');
+      final isDirectSubnet = targetDevice.ipAddresses.any(
+        (ip) =>
+            ip.startsWith('192.168.49.') ||
+            ip.startsWith('192.168.43.') ||
+            ip.startsWith('192.168.137.'),
+      );
+      final bandInfo = _wifiBandInfo;
+      const streamCount = AppConstants.defaultParallelStreams;
+      AppLogger.info(
+        'sendToDevice requested to ${targetDevice.name} with ${files.length} files '
+        '(streams=$streamCount direct=$isDirectSubnet band=${bandInfo?.band ?? 'unknown'} '
+        'freq=${bandInfo?.frequencyMhz ?? 0}MHz linkSpeed=${bandInfo?.linkSpeedMbps ?? -1}Mbps)',
+      );
       final session = await _transferManager!.sendFiles(
         targetDevice: targetDevice,
         files: files,
-        parallelStreams: AppConstants.defaultParallelStreams,
+        parallelStreams: streamCount,
       );
       return session;
     } catch (e, st) {
       AppLogger.error('Send to device error to ${targetDevice.name}', e, st);
       return _activeSession;
+    }
+  }
+
+  /// Refreshes local network/band state after a P2P/hotspot connection succeeds
+  /// and optionally starts sending queued files.
+  Future<void> completeHotspotConnection(
+    HotspotConnectResult result, {
+    bool sendFiles = true,
+  }) async {
+    if (!result.success || result.peer == null) return;
+    try {
+      _myDevice = await deviceInfoService.getLocalDeviceInfo();
+      await refreshPhysicalLinkInfo();
+    } catch (_) {}
+    _transferManager?.dropStandbyConnection(result.peer!.id);
+    if (sendFiles && _selectedFiles.isNotEmpty) {
+      unawaited(sendToDevice(result.peer!));
     }
   }
 
@@ -1043,26 +1230,31 @@ class TransferController extends ChangeNotifier {
     return result;
   }
 
-  /// Handles an inbound request from a peer asking to open a 5GHz Wi-Fi Direct group.
-  /// Hosting a 5GHz Wi-Fi Direct group is not supported on Windows Desktop.
+  /// Handles an inbound request from a peer (on slow 2.4GHz) asking this
+  /// Android phone to open a 5GHz Wi-Fi Direct group.
   Future<Map<String, dynamic>> _handleUpgrade5GhzRequest() async {
     return {
       'success': false,
       'unsupported5Ghz': true,
-      'error': '5GHz Wi-Fi Direct hosting is not supported on Windows Desktop',
+      'error': '5GHz Wi-Fi Direct only supported on Android',
     };
   }
 
-  /// Returns true when either this device OR the target Android peer is on a
-  /// slow 2.4GHz Wi-Fi link, AND both devices genuinely support 5GHz Direct.
+  /// Returns true on Windows when either the PC OR the target Android peer is
+  /// on a slow 2.4GHz Wi-Fi link and both support 5GHz Direct.
+  /// Disabled for Android-to-Android so tapping a phone from Home/Radar sends
+  /// directly over the current Wi-Fi without interrupting with an upgrade popup.
   Future<bool> shouldOffer5GhzUpgrade(DeviceInfo peer) async {
-    if (!Platform.isWindows && !Platform.isAndroid) return false;
+    if (!Platform.isWindows) return false;
     if (peer.os.toLowerCase() != 'android') return false;
     if (!peer.supports5Ghz) return false;
     if (_unsupportedFiveGhzPeers.contains(peer.id)) return false;
-    if (peer.ipAddresses.any(
-      (ip) => ip.startsWith('192.168.49.') || ip.startsWith('192.168.137.'),
-    )) {
+    bool isDirectIp(String ip) =>
+        ip.startsWith('192.168.49.') ||
+        ip.startsWith('192.168.43.') ||
+        ip.startsWith('192.168.137.');
+    if (peer.ipAddresses.any(isDirectIp) ||
+        (_myDevice?.ipAddresses.any(isDirectIp) ?? false)) {
       return false;
     }
 
@@ -1295,7 +1487,7 @@ class TransferController extends ChangeNotifier {
   }
 
   void _handleOpenReceiveQrRequested() {
-    if (ReceiveQrScreen.isOpen || isInPairedSession || _activeSession != null) {
+    if (ReceiveQrScreen.isOpen || isInPairedSession || _hasLiveActiveSession) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1325,23 +1517,27 @@ class TransferController extends ChangeNotifier {
     _pairedViaDirect5Ghz = false;
     _transferManager?.activePairedPeerId = null;
     if (peer != null && _transferManager != null) {
-      unawaited(_transferManager!.sendPairRoomDisconnect(peer));
+      try {
+        await _transferManager!
+            .sendPairRoomDisconnect(peer)
+            .timeout(const Duration(milliseconds: 500), onTimeout: () {});
+      } catch (_) {}
     }
     await disconnectAndCleanup();
   }
 
-  void _checkAndDispatchQueuedFiles(DeviceInfo peer) {
-    if (_queuedFiles.isEmpty) return;
-    final nextFiles = List<FileMetadata>.from(_queuedFiles);
-    _queuedFiles.clear();
+  void _checkAndDispatchQueuedFiles(DeviceInfo fallbackPeer) {
+    if (_queuedTransfers.isEmpty) return;
+    final next = _queuedTransfers.removeAt(0);
+    final target = next.target ?? fallbackPeer;
     notifyListeners();
 
-    AppLogger.info('Auto-dispatching ${nextFiles.length} queued files to ${peer.name}...');
-    Future.delayed(const Duration(milliseconds: 600), () {
-      for (final f in nextFiles) {
-        _selectedFiles.add(f);
-      }
-      sendToDevice(peer);
+    AppLogger.info('Auto-dispatching ${next.files.length} queued files to ${target.name}...');
+    _queuedDispatchTimer?.cancel();
+    _queuedDispatchTimer = Timer(const Duration(milliseconds: 600), () {
+      _queuedDispatchTimer = null;
+      if (_transferManager == null) return;
+      unawaited(_sendFilesNow(target, next.files));
     });
   }
 
@@ -1371,8 +1567,10 @@ class TransferController extends ChangeNotifier {
       final isStillRunning = active != null &&
           (active.status == TransferStatus.transferring ||
               active.status == TransferStatus.paused ||
-              active.status == TransferStatus.connecting);
+              active.status == TransferStatus.connecting ||
+              active.status == TransferStatus.waitingApproval);
       if (isStillRunning) {
+        _rememberSession(_dismissedSessionIds, active.sessionId);
         try {
           await cancelTransfer().timeout(const Duration(milliseconds: 500));
         } catch (_) {}
@@ -1387,11 +1585,18 @@ class TransferController extends ChangeNotifier {
   /// service, and tears down Wi-Fi Direct / Hotspot / Windows Wi-Fi switch
   /// asynchronously so the UI never blocks when tapping Done or Cancel.
   Future<void> disconnectAndCleanup() async {
+    _queuedDispatchTimer?.cancel();
+    _queuedDispatchTimer = null;
+
     final active = _activeSession;
+    if (active != null) {
+      _rememberSession(_dismissedSessionIds, active.sessionId);
+    }
     final isStillRunning = active != null &&
         (active.status == TransferStatus.transferring ||
-         active.status == TransferStatus.paused ||
-         active.status == TransferStatus.connecting);
+            active.status == TransferStatus.paused ||
+            active.status == TransferStatus.connecting ||
+            active.status == TransferStatus.waitingApproval);
 
     if (isStillRunning) {
       try {
@@ -1401,7 +1606,7 @@ class TransferController extends ChangeNotifier {
 
     clearActiveSession();
     clearSelectedFiles();
-    _queuedFiles.clear();
+    _queuedTransfers.clear();
     _pairedPeer = null;
     _pairSessionId = null;
     _pairedViaDirect5Ghz = false;
@@ -1411,6 +1616,9 @@ class TransferController extends ChangeNotifier {
       unawaited(() async {
         try {
           await WindowsHotspotService.restorePreviousWifi();
+          _myDevice = await deviceInfoService.getLocalDeviceInfo();
+          _transferManager?.myDevice = _myDevice!;
+          _discoveryService.updateLocalDevice(_myDevice!);
           await refreshPhysicalLinkInfo();
         } catch (_) {}
       }());
@@ -1464,6 +1672,7 @@ class TransferController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _queuedDispatchTimer?.cancel();
     _bandRefreshTimer?.cancel();
     _peersSub?.cancel();
     _sessionSub?.cancel();

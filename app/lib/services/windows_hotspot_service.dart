@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import '../core/logger.dart';
 import '../transports/lan/network_interface_helper.dart';
 
@@ -38,6 +40,7 @@ class WindowsWifiStatus {
 class WindowsHotspotService {
   static String? _savedHomeSsid;
   static String? _activeTempSsid;
+  static int _tempFileNonce = 0;
 
   static String? get savedHomeSsid => _savedHomeSsid;
   static bool get hasActiveHotspotSwitch => _activeTempSsid != null;
@@ -55,11 +58,72 @@ class WindowsHotspotService {
     bool is5Ghz = false;
     bool supports5Ghz = false;
 
+    // 1. Locale-independent query via PowerShell Get-NetAdapter / Get-NetConnectionProfile.
     try {
-      final ifaceRes = await Process.run('netsh', ['wlan', 'show', 'interfaces']);
+      const psScript = r'''
+$wlan = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PhysicalMediaType -match '802\.11' -or $_.MediaType -match '802\.11' })
+$hasAdapter = $wlan.Count -gt 0
+$connected = $false
+$profileName = $null
+if ($hasAdapter) {
+  $upAliases = @($wlan | Where-Object { $_.Status -eq 'Up' } | Select-Object -ExpandProperty Name)
+  if ($upAliases.Count -gt 0) {
+    $connected = $true
+    $prof = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $upAliases -contains $_.InterfaceAlias } | Select-Object -First 1
+    if ($null -ne $prof -and $null -ne $prof.Name) {
+      $profileName = [string]$prof.Name
+    }
+  }
+}
+[PSCustomObject]@{
+  hasAdapter = $hasAdapter
+  isConnected = $connected
+  profileName = $profileName
+} | ConvertTo-Json -Compress
+''';
+      final psRes = await Process.run(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      ).timeout(const Duration(seconds: 6));
+      if (psRes.exitCode == 0) {
+        final raw = psRes.stdout.toString().trim();
+        if (raw.startsWith('{')) {
+          final map = jsonDecode(raw) as Map<String, dynamic>;
+          hasAdapter = map['hasAdapter'] == true;
+          isConnected = map['isConnected'] == true;
+          final prof = map['profileName'] as String?;
+          if (prof != null && prof.trim().isNotEmpty) {
+            currentSsid = prof.trim();
+          }
+        }
+      }
+    } catch (e) {
+      AppLogger.warning('Failed to query Windows Wi-Fi via PowerShell: $e');
+    }
+
+    // 2. Supplement with netsh numeric/protocol fields (exact SSID, channel, band, radio type).
+    try {
+      final ifaceRes = await Process.run(
+        'netsh',
+        ['wlan', 'show', 'interfaces'],
+      ).timeout(const Duration(seconds: 5));
       final out = ifaceRes.stdout.toString();
       if (ifaceRes.exitCode == 0 && !out.toLowerCase().contains('no wireless interface')) {
-        hasAdapter = true;
+        if (RegExp(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+            .hasMatch(out)) {
+          hasAdapter = true;
+        }
+        final hasBssid = RegExp(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}')
+            .hasMatch(out);
+        if (hasBssid) {
+          isConnected = true;
+        }
+        final has5GhzBandToken = RegExp(r'(?:^|\s)(?:5|6)\s*GHz', multiLine: true)
+            .hasMatch(out);
+        if (has5GhzBandToken) {
+          is5Ghz = true;
+        }
+
         for (final rawLine in out.split('\n')) {
           final line = rawLine.trim();
           final colonIdx = line.indexOf(':');
@@ -70,21 +134,26 @@ class WindowsHotspotService {
           if (key == 'ssid' && val.isNotEmpty) {
             currentSsid = val;
             isConnected = true;
-          } else if (key == 'state' && val.toLowerCase().contains('connected') && !val.toLowerCase().contains('disconnected')) {
+          } else if (key == 'state' &&
+              val.toLowerCase().contains('connected') &&
+              !val.toLowerCase().contains('disconnected')) {
             isConnected = true;
-          } else if (key == 'channel' || key == 'قناة') {
+          } else if (key == 'channel' ||
+              key == 'قناة' ||
+              key == 'canal' ||
+              key == 'kanal') {
             final parsed = int.tryParse(val);
             if (parsed != null) {
               channel = parsed;
               if (parsed >= 36) is5Ghz = true;
             }
-          } else if (key.contains('radio type') &&
-              (val.contains('802.11ac') ||
-                  val.contains('802.11ax') ||
-                  val.contains('802.11a') ||
-                  val.contains('802.11be'))) {
-            // Note: 802.11ac/a are 5GHz; 802.11ax can be 2.4 or 5 so channel takes precedence.
-            if (channel == null && (val.contains('802.11ac') || val.endsWith('802.11a'))) {
+          } else if (key.contains('radio type') ||
+              RegExp(r'802\.11(?:ac|ax|be|a\b)').hasMatch(val)) {
+            // Note: 802.11ac/a are 5GHz; 802.11ax can be 2.4 or 5 so band/channel takes precedence.
+            if (channel == null &&
+                !has5GhzBandToken &&
+                (val.contains('802.11ac') ||
+                    RegExp(r'\b802\.11a\b').hasMatch(val))) {
               is5Ghz = true;
             }
           }
@@ -95,13 +164,16 @@ class WindowsHotspotService {
     }
 
     try {
-      final drvRes = await Process.run('netsh', ['wlan', 'show', 'drivers']);
+      final drvRes = await Process.run(
+        'netsh',
+        ['wlan', 'show', 'drivers'],
+      ).timeout(const Duration(seconds: 5));
       final drvOut = drvRes.stdout.toString();
       if (drvRes.exitCode == 0) {
         supports5Ghz = drvOut.contains('802.11ac') ||
             drvOut.contains('802.11ax') ||
-            drvOut.contains('802.11a') ||
-            drvOut.contains('802.11be');
+            drvOut.contains('802.11be') ||
+            RegExp(r'\b802\.11a\b').hasMatch(drvOut);
       }
     } catch (_) {}
 
@@ -125,7 +197,8 @@ class WindowsHotspotService {
 
   static String _buildWlanProfileXml(String ssid, String password) {
     final escapedSsid = _escapeXml(ssid);
-    final hexSsid = ssid.codeUnits
+    final hexSsid = utf8
+        .encode(ssid)
         .map((b) => b.toRadixString(16).padLeft(2, '0').toUpperCase())
         .join();
 
@@ -182,16 +255,17 @@ class WindowsHotspotService {
 </WLANProfile>''';
   }
 
+  static String _nextTempFileSuffix() {
+    _tempFileNonce++;
+    final rand = Random.secure().nextInt(0xFFFFFF).toRadixString(16).padLeft(6, '0');
+    return '${DateTime.now().microsecondsSinceEpoch}_${_tempFileNonce}_$rand';
+  }
+
   /// Checks whether the Windows machine has an enabled Wi-Fi adapter.
   static Future<bool> hasWifiAdapter() async {
     if (!Platform.isWindows) return false;
-    try {
-      final res = await Process.run('netsh', ['wlan', 'show', 'interfaces']);
-      final out = res.stdout.toString().toLowerCase();
-      return res.exitCode == 0 && !out.contains('no wireless interface');
-    } catch (_) {
-      return false;
-    }
+    final status = await getWifiStatus();
+    return status.hasAdapter;
   }
 
   /// Connects Windows to [ssid] with [password], then waits until the PC
@@ -220,20 +294,26 @@ class WindowsHotspotService {
 
     final tempFile = File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}'
-      'omdashare_wlan_${DateTime.now().millisecondsSinceEpoch}.xml',
+      'omdashare_wlan_${_nextTempFileSuffix()}.xml',
     );
+    bool profileAdded = false;
+    bool connectAttempted = false;
+    bool succeeded = false;
 
     try {
-      // Remember current home/router SSID so we can automatically restore it after transfer
+      // Remember current home/router SSID so we can automatically restore it after transfer.
+      // Never overwrite _savedHomeSsid if we are already switched to a temporary hotspot
+      // (even when that temporary hotspot does not start with 'DIRECT-').
       final status = await getWifiStatus();
-      if (status.isConnected &&
+      if (_activeTempSsid == null &&
+          _savedHomeSsid == null &&
+          status.isConnected &&
           status.currentSsid != null &&
           status.currentSsid != ssid &&
           !status.currentSsid!.startsWith('DIRECT-')) {
         _savedHomeSsid = status.currentSsid;
         AppLogger.info('Saved previous Windows Wi-Fi SSID: $_savedHomeSsid');
       }
-      _activeTempSsid = ssid;
 
       onProgress?.call('Adding Wi-Fi profile for $ssid...');
       await tempFile.writeAsString(_buildWlanProfileXml(ssid, password));
@@ -244,7 +324,7 @@ class WindowsHotspotService {
         'profile',
         'filename=${tempFile.path}',
         'user=current',
-      ]);
+      ]).timeout(const Duration(seconds: 8));
 
       if (addRes.exitCode != 0) {
         final err = '${addRes.stdout} ${addRes.stderr}'.trim();
@@ -254,14 +334,17 @@ class WindowsHotspotService {
           errorMessage: 'Could not add Wi-Fi profile ($err)',
         );
       }
+      profileAdded = true;
+      _activeTempSsid = ssid;
 
       onProgress?.call('Connecting to $ssid...');
+      connectAttempted = true;
       final connRes = await Process.run('netsh', [
         'wlan',
         'connect',
         'name=$ssid',
         'ssid=$ssid',
-      ]);
+      ]).timeout(const Duration(seconds: 8));
 
       if (connRes.exitCode != 0) {
         final err = '${connRes.stdout} ${connRes.stderr}'.trim();
@@ -286,6 +369,7 @@ class WindowsHotspotService {
       while (DateTime.now().isBefore(deadline)) {
         final ips = await NetworkInterfaceHelper.getLocalIPv4Addresses();
         if (targetPrefix != null) {
+          matchedIp = null;
           for (final ip in ips) {
             if (ip.startsWith(targetPrefix)) {
               matchedIp = ip;
@@ -298,26 +382,39 @@ class WindowsHotspotService {
 
         if (matchedIp != null) {
           if (targetIp == null || targetIp.isEmpty) {
-            return WindowsHotspotResult(success: true, localIp: matchedIp);
-          }
-
-          try {
-            final socket = await Socket.connect(
-              targetIp,
-              targetPort,
-              timeout: const Duration(milliseconds: 900),
-            );
-            await socket.close();
-            AppLogger.info(
-              'Windows connected to $ssid (local=$matchedIp, peer=$targetIp:$targetPort)',
-            );
-            return WindowsHotspotResult(success: true, localIp: matchedIp);
-          } catch (_) {
-            // DHCP just finished or peer socket still warming up; keep polling.
+            final currentStatus = await getWifiStatus();
+            if (currentStatus.currentSsid == ssid) {
+              succeeded = true;
+              return WindowsHotspotResult(success: true, localIp: matchedIp);
+            }
+          } else {
+            try {
+              final socket = await Socket.connect(
+                targetIp,
+                targetPort,
+                timeout: const Duration(milliseconds: 900),
+              );
+              await socket.close();
+              AppLogger.info(
+                'Windows connected to $ssid (local=$matchedIp, peer=$targetIp:$targetPort)',
+              );
+              succeeded = true;
+              return WindowsHotspotResult(success: true, localIp: matchedIp);
+            } catch (_) {
+              // DHCP just finished or peer socket still warming up; keep polling.
+            }
           }
         }
 
         await Future.delayed(const Duration(milliseconds: 500));
+      }
+
+      if (targetIp == null || targetIp.isEmpty) {
+        return WindowsHotspotResult(
+          success: false,
+          localIp: matchedIp,
+          errorMessage: 'Timed out verifying Wi-Fi connection to $ssid',
+        );
       }
 
       if (matchedIp != null) {
@@ -337,6 +434,16 @@ class WindowsHotspotService {
       AppLogger.error('WindowsHotspotService error', e, st);
       return WindowsHotspotResult(success: false, errorMessage: e.toString());
     } finally {
+      if (!succeeded) {
+        if (profileAdded) {
+          await removeProfile(ssid);
+        }
+        if (connectAttempted) {
+          await restorePreviousWifi();
+        } else if (_activeTempSsid == ssid) {
+          _activeTempSsid = null;
+        }
+      }
       try {
         if (await tempFile.exists()) {
           await tempFile.delete();

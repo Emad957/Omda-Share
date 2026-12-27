@@ -49,17 +49,17 @@ class FileOpenerService {
       } else if (Platform.isWindows) {
         if (forceChooser) {
           // Trigger native Windows "How do you want to open this file?" dialog
-          await Process.run('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', filePath]);
-          return FileOpenStatus.opened;
+          final res = await Process.run('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', filePath]);
+          return res.exitCode == 0 ? FileOpenStatus.opened : FileOpenStatus.error;
         }
-        await Process.run('cmd', ['/c', 'start', '', filePath]);
-        return FileOpenStatus.opened;
+        final res = await Process.run('cmd', ['/c', 'start', '', filePath]);
+        return res.exitCode == 0 ? FileOpenStatus.opened : FileOpenStatus.error;
       } else if (Platform.isMacOS) {
-        await Process.run('open', [filePath]);
-        return FileOpenStatus.opened;
+        final res = await Process.run('open', [filePath]);
+        return res.exitCode == 0 ? FileOpenStatus.opened : FileOpenStatus.error;
       } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [filePath]);
-        return FileOpenStatus.opened;
+        final res = await Process.run('xdg-open', [filePath]);
+        return res.exitCode == 0 ? FileOpenStatus.opened : FileOpenStatus.error;
       } else {
         return FileOpenStatus.error;
       }
@@ -76,6 +76,11 @@ class FileOpenerService {
   static Future<void> openContainingFolder(String filePathOrDir) async {
     try {
       final isDir = await FileSystemEntity.isDirectory(filePathOrDir);
+      final isFile = !isDir && await File(filePathOrDir).exists();
+      if (!isDir && !isFile) {
+        AppLogger.warning('Cannot open folder, path not found: $filePathOrDir');
+        return;
+      }
       final dirPath = isDir ? filePathOrDir : File(filePathOrDir).parent.path;
 
       if (Platform.isAndroid) {
@@ -83,14 +88,18 @@ class FileOpenerService {
           'folderPath': dirPath,
         });
       } else if (Platform.isWindows) {
-        if (!isDir && await File(filePathOrDir).exists()) {
-          // Select and highlight file in Windows File Explorer
-          await Process.run('explorer.exe', ['/select,', filePathOrDir]);
+        if (isFile) {
+          // Select and highlight file in Windows File Explorer (/select,<path> must be a single arg)
+          await Process.run('explorer.exe', ['/select,$filePathOrDir']);
         } else {
           await Process.run('explorer.exe', [dirPath]);
         }
       } else if (Platform.isMacOS) {
-        await Process.run('open', ['-R', filePathOrDir]);
+        if (isDir) {
+          await Process.run('open', [dirPath]);
+        } else {
+          await Process.run('open', ['-R', filePathOrDir]);
+        }
       } else if (Platform.isLinux) {
         await Process.run('xdg-open', [dirPath]);
       }
