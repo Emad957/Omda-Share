@@ -518,6 +518,10 @@ class TransferController extends ChangeNotifier {
   }
 
   void _handleIncomingClipboardText(DeviceInfo sender, String text) {
+    final cleanText = text.replaceAll(
+      RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'),
+      '',
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = rootNavigatorKey.currentContext;
       if (ctx == null) return;
@@ -533,11 +537,18 @@ class TransferController extends ChangeNotifier {
             style: const TextStyle(fontSize: 17),
           ),
           content: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 260),
-            child: SingleChildScrollView(
-              child: SelectableText(
-                text,
-                style: const TextStyle(fontSize: 14, height: 1.45),
+            constraints: BoxConstraints(
+              maxWidth: 520,
+              maxHeight: (MediaQuery.sizeOf(dialogCtx).height * 0.55)
+                  .clamp(160.0, 340.0),
+            ),
+            child: SizedBox(
+              width: double.maxFinite,
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  cleanText,
+                  style: const TextStyle(fontSize: 13.5, height: 1.45),
+                ),
               ),
             ),
           ),
@@ -550,7 +561,7 @@ class TransferController extends ChangeNotifier {
               icon: const Icon(Icons.copy_rounded, size: 16),
               label: Text(s.copy),
               onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: text));
+                await Clipboard.setData(ClipboardData(text: cleanText));
                 if (dialogCtx.mounted) {
                   Navigator.pop(dialogCtx);
                   ScaffoldMessenger.of(ctx).showSnackBar(

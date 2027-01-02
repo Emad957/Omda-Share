@@ -5,6 +5,18 @@ All notable changes to **OmdaShare (Windows Desktop)** will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2027-01-02
+
+### Added
+- **Web Share shortcut on Radar screen**: added a clean `Web Share` button in the bottom bar of `RadarDiscoveryScreen` (desktop & mobile) so you can instantly share the already-selected files over a browser link when the other device doesn't have OmdaShare installed.
+
+### Changed
+- **Refreshed Home header**: updated the opening screen header to display `Omda` at the start edge with the OmdaShare vector logo pinned cleanly to the opposite edge (LTR & RTL aware).
+
+### Fixed
+- **Windows Firewall detection**: switched `WindowsFirewallService.isFirewallConfigured()` from `Get-NetFirewallRule` (which could return empty results on some Windows systems) to direct `netsh advfirewall firewall show rule` parsing with localized Windows support.
+- **Received text dialog & log sanitization**: stripped stray control/`NUL` bytes from `AppLogger.getAllLogsAsString()` (falling back to the clean chronological ring buffer if the log file contains `\x00`) and from incoming clipboard text, and constrained the received text `AlertDialog` width/height for clean scrolling on desktop.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added

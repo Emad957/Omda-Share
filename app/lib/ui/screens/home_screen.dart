@@ -11,6 +11,7 @@ import '../dialogs/clipboard_beam_sheet.dart';
 import '../dialogs/connect_guide_sheet.dart';
 import '../widgets/app_layout.dart';
 import '../widgets/app_ui.dart';
+import '../widgets/omda_brand_title.dart';
 import 'paired_session_screen.dart';
 import 'preparations_screen.dart';
 import 'receive_qr_screen.dart';
@@ -130,8 +131,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text('OmdaShare',
-                            style: theme.textTheme.headlineMedium),
+                        OmdaBrandTitle(style: theme.textTheme.headlineMedium),
 
                         if (Platform.isAndroid || Platform.isIOS) ...[
                           const SizedBox(height: 24),

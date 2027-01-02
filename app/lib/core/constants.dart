@@ -2,7 +2,7 @@
 
 class AppConstants {
   static const String appName = 'OmdaShare';
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '1.3.0';
   static const int protocolVersion = 1;
 
   // Network Ports

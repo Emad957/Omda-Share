@@ -17,29 +17,67 @@ class WindowsFirewallService {
     return base64Encode(bytes);
   }
 
-  /// Checks if Windows Defender Firewall has enabled inbound Allow rules for OmdaShare (TCP + UDP)
+  static bool _ruleOutputLooksAllowed(String output) {
+    final hasEnglishFields =
+        RegExp(r'^Enabled:\s', multiLine: true).hasMatch(output) &&
+        RegExp(r'^Direction:\s', multiLine: true).hasMatch(output) &&
+        RegExp(r'^Action:\s', multiLine: true).hasMatch(output);
+
+    if (!hasEnglishFields) {
+      // Localized Windows output: rule exists (exitCode == 0), assume valid.
+      return output.trim().isNotEmpty;
+    }
+
+    // Parse blocks separated by blank lines so a rule only passes if the same
+    // block is Enabled=Yes, Direction=In, and Action=Allow.
+    final blocks = output.split(RegExp(r'\r?\n\r?\n'));
+    for (final block in blocks) {
+      final enabled = RegExp(
+        r'^Enabled:\s*Yes\b',
+        multiLine: true,
+        caseSensitive: false,
+      ).hasMatch(block);
+      final inbound = RegExp(
+        r'^Direction:\s*In\b',
+        multiLine: true,
+        caseSensitive: false,
+      ).hasMatch(block);
+      final allow = RegExp(
+        r'^Action:\s*Allow\b',
+        multiLine: true,
+        caseSensitive: false,
+      ).hasMatch(block);
+      if (enabled && inbound && allow) return true;
+    }
+    return false;
+  }
+
+  static Future<bool> _hasAllowedRule(String displayName) async {
+    final res = await Process.run(
+      'netsh',
+      ['advfirewall', 'firewall', 'show', 'rule', 'name=$displayName'],
+    ).timeout(const Duration(seconds: 5));
+
+    if (res.exitCode != 0) return false;
+    final out = (res.stdout ?? '').toString();
+    return _ruleOutputLooksAllowed(out);
+  }
+
+  /// Checks if Windows Defender Firewall has enabled inbound Allow rules for OmdaShare (TCP + UDP).
+  ///
+  /// Uses `netsh advfirewall` directly instead of `Get-NetFirewallRule`, which
+  /// is slower and can return empty results on some Windows configurations.
   static Future<bool> isFirewallConfigured() async {
     if (!Platform.isWindows) return true;
     if (_isConfiguredCached == true) return true;
 
     try {
-      const checkScript = '''
-\$tcp = Get-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue | Where-Object { \$_.Enabled -eq 'True' -and \$_.Action -eq 'Allow' -and \$_.Direction -eq 'Inbound' }
-\$udp = Get-NetFirewallRule -DisplayName '$discoveryRuleName' -ErrorAction SilentlyContinue | Where-Object { \$_.Enabled -eq 'True' -and \$_.Action -eq 'Allow' -and \$_.Direction -eq 'Inbound' }
-if (\$tcp -and \$udp) { exit 0 } else { exit 1 }
-''';
-      final encoded = _encodePowerShellUtf16LeBase64(checkScript);
-      final res = await Process.run(
-        'powershell',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-      ).timeout(const Duration(seconds: 10));
-
-      final configured = res.exitCode == 0;
-      if (configured) {
-        _isConfiguredCached = true;
-      } else {
-        _isConfiguredCached = null;
-      }
+      final results = await Future.wait([
+        _hasAllowedRule(ruleName),
+        _hasAllowedRule(discoveryRuleName),
+      ]);
+      final configured = results[0] && results[1];
+      _isConfiguredCached = configured ? true : null;
       return configured;
     } catch (e) {
       AppLogger.warning('Could not query Windows Firewall status: $e');

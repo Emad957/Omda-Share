@@ -106,18 +106,27 @@ class AppLogger {
     return list.sublist(list.length - count);
   }
 
+  static String _sanitizeLogText(String raw) {
+    return raw.replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '');
+  }
+
   static Future<String> getAllLogsAsString() async {
     try {
       await _fileSink?.flush();
     } catch (_) {}
     if (_logFile != null && await _logFile!.exists()) {
       try {
-        return await _logFile!.readAsString();
+        final raw = await _logFile!.readAsString();
+        // If the log file contains NUL bytes (e.g. concurrent sink offset),
+        // prefer the clean chronological in-memory ring buffer.
+        if (!raw.contains('\x00') && raw.isNotEmpty) {
+          return _sanitizeLogText(raw);
+        }
       } catch (e) {
         // Fallback to memory
       }
     }
-    return _recentLogs.map((e) => e.format()).join('\n');
+    return _sanitizeLogText(_recentLogs.map((e) => e.format()).join('\n'));
   }
 
   static void _log(

@@ -12,6 +12,7 @@ import '../widgets/app_ui.dart';
 import 'preparations_screen.dart';
 import 'qr_scanner_screen.dart';
 import 'transfer_screen.dart';
+import 'web_share_screen.dart';
 
 /// Clean radar discovery screen showing nearby Wi-Fi devices floating around
 /// the animated radar rings. On mobile, includes a single bottom "Scan QR Code"
@@ -84,6 +85,15 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
       context: context,
       isSender: true,
       onReadyBuilder: () => QrScannerScreen(controller: widget.controller),
+    );
+  }
+
+  void _openWebShare(BuildContext context) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => WebShareScreen(controller: widget.controller),
+      ),
     );
   }
 
@@ -273,7 +283,7 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
                         },
                       ),
                     ),
-                    if (isMobile)
+                    if (isMobile || !widget.isReceivingMode)
                       Container(
                         padding: AppLayout.bottomBarPadding(context),
                         decoration: BoxDecoration(
@@ -286,17 +296,44 @@ class _RadarDiscoveryScreenState extends State<RadarDiscoveryScreen>
                             ),
                           ),
                         ),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: () => _openQrScanner(context),
-                            icon: const Icon(
-                              Icons.qr_code_scanner_rounded,
-                              size: 20,
-                            ),
-                            label: Text(strings.scanQrCode),
-                          ),
-                        ),
+                        child: isMobile
+                            ? Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: ElevatedButton.icon(
+                                      onPressed: () => _openQrScanner(context),
+                                      icon: const Icon(
+                                        Icons.qr_code_scanner_rounded,
+                                        size: 20,
+                                      ),
+                                      label: Text(strings.scanQrCode),
+                                    ),
+                                  ),
+                                  if (!widget.isReceivingMode) ...[
+                                    const SizedBox(height: 6),
+                                    TextButton.icon(
+                                      onPressed: () => _openWebShare(context),
+                                      icon: const Icon(
+                                        Icons.public_rounded,
+                                        size: 18,
+                                      ),
+                                      label: Text(strings.webShare),
+                                    ),
+                                  ],
+                                ],
+                              )
+                            : Center(
+                                child: OutlinedButton.icon(
+                                  onPressed: () => _openWebShare(context),
+                                  icon: const Icon(
+                                    Icons.public_rounded,
+                                    size: 19,
+                                  ),
+                                  label: Text(strings.webShare),
+                                ),
+                              ),
                       ),
                   ],
                 ),
