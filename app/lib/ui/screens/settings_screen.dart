@@ -13,6 +13,7 @@ import '../../services/system_share_service.dart';
 import '../../domain/models/wifi_band_info.dart';
 import '../../transports/lan/network_interface_helper.dart';
 import '../widgets/app_ui.dart';
+import 'desktop_support_screen.dart';
 import 'send_picker_screen.dart';
 import 'web_share_screen.dart';
 
@@ -68,6 +69,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final content = ListView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 28),
           children: [
+            _buildSupportBannerCard(context, strings),
+            const SizedBox(height: 16),
             AppCard(
               padding: EdgeInsets.zero,
               clip: true,
@@ -305,6 +308,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildSupportBannerCard(BuildContext context, AppStrings strings) {
+    final primary = AppTheme.primaryOf(context);
+    final container = AppTheme.primaryContainerOf(context);
+    final theme = Theme.of(context);
+
+    return AppCard(
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const DesktopSupportScreen()),
+      ),
+      color: container.withValues(alpha: 0.4),
+      borderColor: primary.withValues(alpha: 0.2),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: container,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.favorite_outline_rounded,
+              size: 18,
+              color: primary,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              strings.supportTitle,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: AppTheme.textPrimaryOf(context),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

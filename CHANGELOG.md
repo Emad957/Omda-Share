@@ -5,6 +5,11 @@ All notable changes to **OmdaShare (Windows Desktop)** will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2027-01-02
+
+### Added
+- **Desktop Support screen (`DesktopSupportScreen`)**: added a clean, calm `Support` banner card at the top of `SettingsScreen` opening a 100% offline, privacy-first support screen with automatic region detection (`InstaPay` for Egypt, `Airtm` globally), a 15-country selector with crisp vector flags rendered via `CustomPaint` (works cleanly on Windows, Linux, and macOS without emoji fallback boxes), QR codes, browser launch, copy-link, and 1-click switching between methods across all 6 supported languages.
+
 ## [1.3.0] - 2027-01-02
 
 ### Added

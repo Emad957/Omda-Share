@@ -1446,4 +1446,19 @@ class AppStrings {
         'ur' => 'موجودہ وائی فائی سے بھیجیں',
         _ => 'Send via current Wi-Fi',
       };
+
+  // ── Support the Developer (Desktop) ──────────────────────────────────────
+  String get supportTitle => tr('supportTitle');
+  String get supportScreenTitle => tr('supportScreenTitle');
+  String get supportHeadline => tr('supportHeadline');
+  String get supportBody => tr('supportBody');
+  String get supportSelectCountry => tr('supportSelectCountry');
+  String get supportInstaPayDesc => tr('supportInstaPayDesc');
+  String get supportAirtmDesc => tr('supportAirtmDesc');
+  String get supportOpenInstaPay => tr('supportOpenInstaPay');
+  String get supportOpenAirtm => tr('supportOpenAirtm');
+  String get supportSwitchToAirtm => tr('supportSwitchToAirtm');
+  String get supportSwitchToInstaPay => tr('supportSwitchToInstaPay');
+  String get supportScanHint => tr('supportScanHint');
+  String get supportLinkCopied => tr('supportLinkCopied');
 }
